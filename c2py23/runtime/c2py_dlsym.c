@@ -480,6 +480,9 @@ static void _c2py_runtime_init_once(void)
     RESOLVE_REQ(C2PY.Tuple_GetItem, "PyTuple_GetItem");
     if (C2PY.Tuple_New == NULL || C2PY.Tuple_SetItem == NULL ||
         C2PY.Tuple_Size == NULL || C2PY.Tuple_GetItem == NULL) return;
+    C2PY.tuple_type = _resolve_raw("PyTuple_Type");
+    RESOLVE(C2PY.Type_IsSubtype, "PyType_IsSubtype");
+    RESOLVE(C2PY.Object_IsInstance, "PyObject_IsInstance");
 
     RESOLVE(C2PY.Bytes_FromStringAndSize, "PyBytes_FromStringAndSize");
     if (C2PY.Bytes_FromStringAndSize == NULL)

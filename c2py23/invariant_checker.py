@@ -114,10 +114,15 @@ def _check_one_wrapper(lines, start_lineno):
             continue
 
         # Also detect cleanup by the unpin pattern when label is absent
-        if not in_cleanup and re.match(r"\s*c2py_unpin_buffer\(&(pin_\w+)\);", line):
+        if not in_cleanup and (
+            re.match(r"\s*c2py_unpin_buffer\(&(pin_\w+)\);", line)
+            or re.match(r"\s*c2py_planes_unpin\((pin_\w+),\s*\d+\);", line)
+        ):
             in_cleanup = True
 
         m = re.match(r".*if\s*\(\s*c2py_pin\(([^,]+),\s*&(pin_\w+),\s*&(info_\w+),", line)
+        if not m:
+            m = re.match(r".*if\s*\(\s*c2py_pin_planes\(([^,]+),\s*(pin_\w+),\s*&(pinfo_\w+),", line)
         if m:
             buf_name = m.group(3)
             acquire_count += 1
@@ -164,6 +169,15 @@ def _check_one_wrapper(lines, start_lineno):
                 pin_name = m.group(1)
                 # Derive info_ name from pin_ name
                 exp_info = pin_name.replace("pin_", "info_", 1)
+                released.append(exp_info)
+                continue
+            m = re.match(
+                r"\s*c2py_planes_unpin\((pin_\w+),\s*\d+\);",
+                line,
+            )
+            if m:
+                pin_name = m.group(1)
+                exp_info = pin_name.replace("pin_", "pinfo_", 1)
                 released.append(exp_info)
                 continue
 

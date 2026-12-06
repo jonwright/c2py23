@@ -83,6 +83,9 @@ typedef struct {
     int (*Tuple_SetItem)(PyObject*, Py_ssize_t, PyObject*);
     Py_ssize_t (*Tuple_Size)(PyObject*);
     PyObject* (*Tuple_GetItem)(PyObject*, Py_ssize_t);
+    void *tuple_type;
+    int (*Type_IsSubtype)(void*, void*);
+    int (*Object_IsInstance)(PyObject*, PyObject*);
 
     /* String construction (ASCII bytes only, no unicode/encodings) */
     PyObject* (*Bytes_FromStringAndSize)(const char*, Py_ssize_t);
@@ -508,6 +511,70 @@ c2py_stride_at(const c2py_ptr_info *info, int k)
     return _s;
 }
 
+/* Silent check: returns 1 if C-contiguous or Fortran-contiguous (and sets
+ * *slow_axis / *fast_axis), 0 otherwise. */
+static inline int
+c2py_is_dense_contiguous(const c2py_ptr_info *info, int *slow_axis, int *fast_axis)
+{
+    int _ok = 1;
+    int _d;
+    Py_ssize_t _expected;
+
+    /* NULL strides mean C order (PEP 3118).  The ndarray and DLPack
+     * backends give shape and strides whenever ndim >= 1, the 2.7 old
+     * buffer API has ndim 1 with neither; only a PEP 3118 exporter that
+     * ignores the PyBUF_STRIDES request leaves strides out otherwise. */
+    if (info->strides == NULL && (info->ndim <= 1 || info->shape != NULL)) {
+        *slow_axis = 0;
+        *fast_axis = (int)(info->ndim - 1);
+        return 1;
+    }
+    if (info->len == 0) {
+        *slow_axis = 0;
+        *fast_axis = (int)(info->ndim - 1);
+        return 1;
+    }
+    if (info->ndim < 1)
+        return 1;
+    /* A non-conforming exporter with no shape (and ndim >= 1) has no
+     * layout to check: rejected below, shape[] is never indexed. */
+    /* An axis of length 1 is never stepped along, so its stride is
+     * irrelevant: numpy leaves it raw (0 for a[None, :], junk under
+     * NPY_RELAXED_STRIDES_DEBUG) and only normalises it in its PEP 3118
+     * export.  C order is tested first so that an array that is both
+     * (e.g. (1, N) or (N, 1)) reports the same axes on every backend. */
+    if (info->shape != NULL) {
+        /* check C-contiguous (row-major): last dim varies fastest */
+        _expected = info->itemsize;
+        for (_d = info->ndim - 1; _d >= 0; _d--) {
+            if (info->shape[_d] == 1) continue;
+            if (info->strides[_d] < 0) { _ok = 0; break; }
+            if (info->strides[_d] != _expected) { _ok = 0; break; }
+            _expected *= info->shape[_d];
+        }
+        if (_ok) {
+            *slow_axis = 0;
+            *fast_axis = (int)(info->ndim - 1);
+            return 1;
+        }
+        /* check F-contiguous (column-major): first dim varies fastest */
+        _ok = 1;
+        _expected = info->itemsize;
+        for (_d = 0; _d < info->ndim; _d++) {
+            if (info->shape[_d] == 1) continue;
+            if (info->strides[_d] < 0) { _ok = 0; break; }
+            if (info->strides[_d] != _expected) { _ok = 0; break; }
+            _expected *= info->shape[_d];
+        }
+        if (_ok) {
+            *slow_axis = (int)(info->ndim - 1);
+            *fast_axis = 0;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* Validate that a buffer is C-contiguous or Fortran-contiguous and report
  * the slowest/fastest varying axis indices through `slow_axis`/`fast_axis`
  * (used by `when:` dispatch on `.slow_axis`/`.fast_axis`).  The caller
@@ -523,71 +590,17 @@ static inline int
 c2py_check_contiguity(const c2py_ptr_info *info, int *slow_axis, int *fast_axis,
                       const char *where)
 {
-    int _ok = 1;
-    int _d;
-    Py_ssize_t _expected;
-
-    /* NULL strides mean C order (PEP 3118).  The ndarray and DLPack
-     * backends give shape and strides whenever ndim >= 1, the 2.7 old
-     * buffer API has ndim 1 with neither; only a PEP 3118 exporter that
-     * ignores the PyBUF_STRIDES request leaves strides out otherwise. */
-    if (info->strides == NULL && (info->ndim <= 1 || info->shape != NULL)) {
-        *slow_axis = 0;
-        *fast_axis = (int)(info->ndim - 1);
+    if (c2py_is_dense_contiguous(info, slow_axis, fast_axis))
         return 0;
-    }
-    if (info->len == 0) {
-        *slow_axis = 0;
-        *fast_axis = (int)(info->ndim - 1);
-        return 0;
-    }
-    /* A non-conforming exporter with no shape (and ndim >= 1) has no
-     * layout to check: rejected below, shape[] is never indexed. */
-    _ok = info->ndim < 1 || info->shape != NULL;
-    /* An axis of length 1 is never stepped along, so its stride is
-     * irrelevant: numpy leaves it raw (0 for a[None, :], junk under
-     * NPY_RELAXED_STRIDES_DEBUG) and only normalises it in its PEP 3118
-     * export.  C order is tested first so that an array that is both
-     * (e.g. (1, N) or (N, 1)) reports the same axes on every backend. */
-    if (_ok && info->ndim >= 1) {
-        /* check C-contiguous (row-major): last dim varies fastest */
-        _expected = info->itemsize;
-        for (_d = info->ndim - 1; _d >= 0; _d--) {
-            if (info->shape[_d] == 1) continue;
-            if (info->strides[_d] < 0) { _ok = 0; break; }
-            if (info->strides[_d] != _expected) { _ok = 0; break; }
-            _expected *= info->shape[_d];
-        }
-        if (_ok) {
-            *slow_axis = 0;
-            *fast_axis = (int)(info->ndim - 1);
-            return 0;
-        }
-        /* check F-contiguous (column-major): first dim varies fastest */
-        _ok = 1;
-        _expected = info->itemsize;
-        for (_d = 0; _d < info->ndim; _d++) {
-            if (info->shape[_d] == 1) continue;
-            if (info->strides[_d] < 0) { _ok = 0; break; }
-            if (info->strides[_d] != _expected) { _ok = 0; break; }
-            _expected *= info->shape[_d];
-        }
-        if (_ok) {
-            *slow_axis = (int)(info->ndim - 1);
-            *fast_axis = 0;
-            return 0;
-        }
-    }
-    if (!_ok) {
+    {
         char _msg[320];
         snprintf(_msg, sizeof(_msg),
             "%s: buffer not contiguous (C or Fortran contiguous required);"
             " pass a contiguous copy, e.g. numpy.ascontiguousarray(x)",
             where ? where : "c2py23");
         PyErr_SetString(PyExc_ValueError, _msg);
-        return -1;
     }
-    return 0;
+    return -1;
 }
 
 /* Reject a non-empty buffer whose data pointer is not aligned for the C
@@ -625,6 +638,93 @@ c2py_check_alignment(const c2py_ptr_info *info, size_t align,
     return 0;
 }
 
+/* Multi-plane buffer descriptor (for K-tuples of 1D contiguous buffers
+ * and outer-strided / dense K-plane 2D buffers). */
+typedef struct {
+    c2py_ptr_info base;
+    void **planes;
+    Py_ssize_t plane_n;
+    Py_ssize_t plane_bytes;
+    Py_ssize_t outer_stride;
+    int nplanes;
+    int max_planes;
+    int is_dense;
+    int is_tuple;
+    int slow_axis;
+    int fast_axis;
+} c2py_planes_info;
+
+/* Byte interval for range-based restrict / no-overlap checking. */
+typedef struct {
+    uintptr_t start;
+    Py_ssize_t len;
+} c2py_byte_range;
+
+static inline int
+c2py_planes_add_ranges(const c2py_planes_info *pinfo, c2py_byte_range *out)
+{
+    int i;
+    if (!pinfo->is_tuple && pinfo->is_dense) {
+        out[0].start = (uintptr_t)pinfo->base.ptr;
+        out[0].len = pinfo->base.len;
+        return 1;
+    }
+    for (i = 0; i < pinfo->nplanes; i++) {
+        out[i].start = (uintptr_t)pinfo->planes[i];
+        out[i].len = pinfo->plane_bytes;
+    }
+    return pinfo->nplanes;
+}
+
+static inline int
+c2py_check_no_overlap_ranges(const c2py_byte_range *ranges, int n_writable, int n)
+{
+    int i, j;
+    uintptr_t a, b;
+    for (i = 0; i < n_writable; i++) {
+        if (ranges[i].len <= 0) continue;
+        a = ranges[i].start;
+        for (j = 0; j < n; j++) {
+            if (i == j || ranges[j].len <= 0) continue;
+            b = ranges[j].start;
+            if (a < b + (uintptr_t)ranges[j].len && b < a + (uintptr_t)ranges[i].len) {
+                PyErr_SetString(PyExc_ValueError, "buffer aliasing forbidden");
+                return -1;
+            }
+        }
+    }
+    return 0;
+}
+
+static inline int
+c2py_check_planes_alignment(const c2py_planes_info *pinfo, size_t align,
+                            const char *ctype, const char *where)
+{
+    int i;
+    uintptr_t off;
+
+    if (pinfo->plane_bytes <= 0 || align < 2 || align > 16
+        || (align & (align - 1)) != 0)
+        return 0;
+    for (i = 0; i < pinfo->nplanes; i++) {
+        off = (uintptr_t)pinfo->planes[i] & (uintptr_t)(align - 1);
+        if (off != 0) {
+            char _msg[400];
+            snprintf(_msg, sizeof(_msg),
+                "%s[%d]: buffer not aligned for the C parameter type %s *"
+                " (alignment " C2PY_LLD ", address %% " C2PY_LLD " == " C2PY_LLD
+                "); pass an aligned copy,"
+                " e.g. numpy.array(x), or set check_alignment: False in the .c2py"
+                " if the C code accepts unaligned data",
+                where ? where : "c2py23", i, ctype ? ctype : "?",
+                (long long)align, (long long)align, (long long)off);
+            PyErr_SetString(PyExc_ValueError, _msg);
+            return -1;
+        }
+    }
+    return 0;
+}
+
 /* Backend tags for c2py_buf_pin.kind -- tells c2py_unpin_buffer
  * which release path to use.  Zero-init = C2PY_PIN_NONE = no-op. */
 #define C2PY_PIN_NONE     0
@@ -634,9 +734,11 @@ c2py_check_alignment(const c2py_ptr_info *info, size_t align,
 
 typedef struct {
     Py_buffer buf;          /* opaque Py_buffer, valid when kind == PEP3118 */
+#if defined(C2PY_TARGET_PYPY) && !defined(C2PY_USE_PYTHON_H)
     char _buf_pad[1200];    /* extra space: PyPy's Py_buffer is up to 1112 bytes
                                (PyBUF_MAX_NDIM=64 with inline arrays), but we
                                compiled with CPython's sizeof(~80) */
+#endif
     int kind;               /* C2PY_PIN_* tag */
     void *ctx;              /* back-end context (DLManagedTensor* for DLPack) */
     char format_buf[8];     /* stack-local format string storage (non-PEP3118) */
@@ -645,9 +747,10 @@ typedef struct {
 } c2py_buf_pin;
 
 /* Reset a pin before acquisition: zero the Py_buffer (sizeof covers
- * the largest CPython layout; the _buf_pad tail is left untouched,
- * it is only scratch for PyPy's larger Py_buffer) and mark it empty
- * so c2py_unpin_buffer is a no-op until a backend succeeds.
+ * the largest CPython layout; on PyPy dlsym builds the _buf_pad tail
+ * is left untouched, it is only scratch for PyPy's larger Py_buffer)
+ * and mark it empty so c2py_unpin_buffer is a no-op until a backend
+ * succeeds.
  * Struct assignment rather than memset: gcc -O2 emits rep stos for a
  * fixed 96-byte memset, which costs more than a few vector stores. */
 static inline void
@@ -1513,6 +1616,359 @@ c2py_pin(PyObject *obj, c2py_buf_pin *pin, c2py_ptr_info *info,
     }
     PyErr_SetString(PyExc_TypeError,
                     "buffer acquisition failed (all backends exhausted)");
+    return -1;
+}
+
+static inline int
+c2py_is_exact_tuple(PyObject *obj)
+{
+#ifdef C2PY_USE_PYTHON_H
+    return PyTuple_CheckExact(obj);
+#else
+    return (!C2PY.is_pypy && C2PY.tuple_type != NULL &&
+            *(void **)((char *)obj + C2PY.ob_type_offset) == C2PY.tuple_type);
+#endif
+}
+
+static inline int
+c2py_is_tuple_subtype(PyObject *obj)
+{
+#ifdef C2PY_USE_PYTHON_H
+    return PyTuple_Check(obj);
+#else
+    if (!C2PY.is_pypy && C2PY.tuple_type != NULL && C2PY.Type_IsSubtype != NULL) {
+        void *tp = *(void **)((char *)obj + C2PY.ob_type_offset);
+        return C2PY.Type_IsSubtype(tp, C2PY.tuple_type);
+    }
+    if (C2PY.Object_IsInstance != NULL && C2PY.tuple_type != NULL) {
+        int r = C2PY.Object_IsInstance(obj, (PyObject *)C2PY.tuple_type);
+        if (r < 0) {
+            C2PY.Err_Clear();
+            return 0;
+        }
+        return r;
+    }
+    return 0;
+#endif
+}
+
+static inline void
+c2py_planes_pin_init(c2py_buf_pin *pins, int k)
+{
+    int i;
+    for (i = 0; i < k; i++) {
+        pins[i].kind = C2PY_PIN_NONE;
+        pins[i].ctx = NULL;
+    }
+}
+
+static inline void
+c2py_planes_unpin(c2py_buf_pin *pins, int k)
+{
+    int i;
+    for (i = k - 1; i >= 0; i--) {
+        c2py_unpin_buffer(&pins[i]);
+    }
+}
+
+static inline int
+c2py_pin_planes(PyObject *obj, c2py_buf_pin *pins, c2py_planes_info *pinfo,
+                void **planes_buf, int k_expected, int want_writable,
+                const uint8_t *src_order, int n_src, const char *where)
+{
+    c2py_ptr_info elem_info;
+    c2py_ptr_info *info;
+    Py_ssize_t tup_len;
+    Py_ssize_t elem_n;
+    Py_ssize_t s0, s1;
+    Py_ssize_t slow_dim, fast_dim, outer_s;
+    Py_ssize_t ng, s, pbytes, abs_s;
+    int outer_ax, inner_ax;
+    int sa, fa;
+    int i;
+    char elem_where[192];
+    char _msg[384];
+    const char *w;
+
+    w = where ? where : "c2py23";
+    memset(&pinfo->base, 0, sizeof(c2py_ptr_info));
+    pinfo->planes = planes_buf;
+    for (i = 0; i < k_expected; i++)
+        planes_buf[i] = NULL;
+    pinfo->plane_n = 0;
+    pinfo->plane_bytes = 0;
+    pinfo->outer_stride = 0;
+    pinfo->nplanes = 0;
+    pinfo->max_planes = k_expected;
+    pinfo->is_dense = 0;
+    pinfo->is_tuple = 0;
+    pinfo->slow_axis = -1;
+    pinfo->fast_axis = -1;
+
+    if (c2py_is_exact_tuple(obj))
+        goto do_tuple;
+
+    if (n_src > 0 && src_order[0] == C2PY_PIN_NDARRAY && !C2PY.is_pypy) {
+        c2py_pin_init(&pins[0]);
+        if (c2py_pin_ndarray(obj, &pins[0], &pinfo->base, want_writable) == 0)
+            goto analyze_single;
+        if (PyErr_Occurred()) {
+            c2py_planes_unpin(pins, k_expected);
+            return -1;
+        }
+        if (c2py_is_tuple_subtype(obj))
+            goto do_tuple;
+        if (n_src > 1) {
+            if (c2py_pin(obj, &pins[0], &pinfo->base, want_writable,
+                         src_order + 1, n_src - 1) == 0)
+                goto analyze_single;
+        } else {
+            PyErr_SetString(PyExc_TypeError,
+                            "buffer acquisition failed (all backends exhausted)");
+        }
+        c2py_planes_unpin(pins, k_expected);
+        return -1;
+    }
+
+    if (c2py_is_tuple_subtype(obj))
+        goto do_tuple;
+
+    c2py_pin_init(&pins[0]);
+    if (c2py_pin(obj, &pins[0], &pinfo->base, want_writable, src_order, n_src) == 0)
+        goto analyze_single;
+    c2py_planes_unpin(pins, k_expected);
+    return -1;
+
+do_tuple:
+    tup_len = PyTuple_Size(obj);
+    if (tup_len < 0) {
+        c2py_planes_unpin(pins, k_expected);
+        return -1;
+    }
+    if (tup_len != (Py_ssize_t)k_expected) {
+        snprintf(_msg, sizeof(_msg),
+                 "%s: expected %d-tuple of 1D buffers (got tuple of length " C2PY_LLD ")",
+                 w, k_expected, (long long)tup_len);
+        PyErr_SetString(PyExc_ValueError, _msg);
+        c2py_planes_unpin(pins, k_expected);
+        return -1;
+    }
+    for (i = 0; i < k_expected; i++) {
+        PyObject *item = PyTuple_GetItem(obj, (Py_ssize_t)i);
+        if (item == NULL) {
+            c2py_planes_unpin(pins, k_expected);
+            return -1;
+        }
+        snprintf(elem_where, sizeof(elem_where), "%s[%d]", w, i);
+        c2py_pin_init(&pins[i]);
+        if (c2py_pin(item, &pins[i], &elem_info, want_writable, src_order, n_src) == -1) {
+            c2py_planes_unpin(pins, k_expected);
+            return -1;
+        }
+        if (elem_info.ndim != 1) {
+            snprintf(_msg, sizeof(_msg),
+                     "%s: expected 1D buffer in tuple (got ndim=%d)",
+                     elem_where, elem_info.ndim);
+            PyErr_SetString(PyExc_ValueError, _msg);
+            c2py_planes_unpin(pins, k_expected);
+            return -1;
+        }
+        sa = -1;
+        fa = -1;
+        if (c2py_check_contiguity(&elem_info, &sa, &fa, elem_where) < 0) {
+            c2py_planes_unpin(pins, k_expected);
+            return -1;
+        }
+        elem_n = (elem_info.len == 0 || elem_info.itemsize <= 0)
+                 ? 0 : (elem_info.len / elem_info.itemsize);
+        if (i == 0) {
+            if (elem_info.len > C2PY_SSIZE_T_MAX / (Py_ssize_t)k_expected) {
+                snprintf(_msg, sizeof(_msg),
+                         "%s: combined tuple byte length overflows Py_ssize_t",
+                         elem_where);
+                PyErr_SetString(PyExc_ValueError, _msg);
+                c2py_planes_unpin(pins, k_expected);
+                return -1;
+            }
+            pinfo->base.ptr = elem_info.ptr;
+            pinfo->base._pin_buf_obj = NULL;
+            pinfo->base.len = elem_info.len * (Py_ssize_t)k_expected;
+            pinfo->base.itemsize = elem_info.itemsize;
+            pinfo->base._ro = elem_info._ro;
+            pinfo->base.ndim = 0;
+            pinfo->base.format = elem_info.format;
+            pinfo->base.shape = NULL;
+            pinfo->base.strides = NULL;
+            pinfo->plane_n = elem_n;
+            pinfo->plane_bytes = elem_info.len;
+        } else {
+            char ft0 = c2py_format_type(pinfo->base.format);
+            char ft1 = c2py_format_type(elem_info.format);
+            int fmt_ok = (elem_info.itemsize == pinfo->base.itemsize);
+            if (fmt_ok) {
+                if (ft0 != '\0') {
+                    fmt_ok = (ft1 == ft0);
+                } else {
+                    fmt_ok = (ft1 == '\0') &&
+                             ((!pinfo->base.format && !elem_info.format) ||
+                              (pinfo->base.format && elem_info.format &&
+                               strcmp(pinfo->base.format, elem_info.format) == 0));
+                }
+            }
+            if (!fmt_ok) {
+                const char *f0 = pinfo->base.format ? pinfo->base.format : "(null)";
+                const char *f1 = elem_info.format ? elem_info.format : "(null)";
+                snprintf(_msg, sizeof(_msg),
+                         "%s: tuple element format mismatch (element 0 has format='%s' "
+                         "itemsize=" C2PY_LLD ", got format='%s' itemsize=" C2PY_LLD ")",
+                         elem_where, f0, (long long)pinfo->base.itemsize,
+                         f1, (long long)elem_info.itemsize);
+                PyErr_SetString(PyExc_ValueError, _msg);
+                c2py_planes_unpin(pins, k_expected);
+                return -1;
+            }
+            if (elem_n != pinfo->plane_n) {
+                snprintf(_msg, sizeof(_msg),
+                         "%s: tuple element length mismatch (element 0 has " C2PY_LLD
+                         " elements, got " C2PY_LLD ")",
+                         elem_where, (long long)pinfo->plane_n, (long long)elem_n);
+                PyErr_SetString(PyExc_ValueError, _msg);
+                c2py_planes_unpin(pins, k_expected);
+                return -1;
+            }
+        }
+        pinfo->planes[i] = elem_info.ptr;
+    }
+    pinfo->is_tuple = 1;
+    pinfo->is_dense = 0;
+    pinfo->nplanes = k_expected;
+    return 0;
+
+analyze_single:
+    info = &pinfo->base;
+    if (c2py_is_dense_contiguous(info, &pinfo->slow_axis, &pinfo->fast_axis)) {
+        pinfo->is_dense = 1;
+        pinfo->is_tuple = 0;
+        if (info->ndim == 1 && k_expected == 1) {
+            pinfo->nplanes = 1;
+            pinfo->plane_n = (info->len == 0 || info->itemsize <= 0)
+                             ? 0 : (info->len / info->itemsize);
+            pinfo->plane_bytes = info->len;
+            pinfo->outer_stride = info->len;
+            pinfo->planes[0] = info->ptr;
+        } else if (info->ndim == 2) {
+            s0 = c2py_shape_at(info, 0);
+            s1 = c2py_shape_at(info, 1);
+            if (info->len == 0) {
+                if (s0 == (Py_ssize_t)k_expected && s1 == 0) {
+                    pinfo->nplanes = k_expected;
+                    pinfo->plane_n = 0;
+                    for (i = 0; i < k_expected; i++)
+                        pinfo->planes[i] = info->ptr;
+                } else if (s1 == (Py_ssize_t)k_expected && s0 == 0) {
+                    pinfo->nplanes = k_expected;
+                    pinfo->plane_n = 0;
+                    for (i = 0; i < k_expected; i++)
+                        pinfo->planes[i] = info->ptr;
+                }
+            } else {
+                slow_dim = c2py_shape_at(info, pinfo->slow_axis);
+                fast_dim = c2py_shape_at(info, pinfo->fast_axis);
+                if (slow_dim == (Py_ssize_t)k_expected) {
+                    outer_s = c2py_stride_at(info, pinfo->slow_axis);
+                    pinfo->nplanes = k_expected;
+                    pinfo->plane_n = fast_dim;
+                    pinfo->plane_bytes = fast_dim * info->itemsize;
+                    pinfo->outer_stride = outer_s;
+                    for (i = 0; i < k_expected; i++)
+                        pinfo->planes[i] = (void *)((char *)info->ptr + (Py_ssize_t)i * outer_s);
+                } else if (fast_dim == (Py_ssize_t)k_expected && slow_dim == 1) {
+                    outer_s = c2py_stride_at(info, pinfo->fast_axis);
+                    pinfo->nplanes = k_expected;
+                    pinfo->plane_n = 1;
+                    pinfo->plane_bytes = info->itemsize;
+                    pinfo->outer_stride = outer_s;
+                    for (i = 0; i < k_expected; i++)
+                        pinfo->planes[i] = (void *)((char *)info->ptr + (Py_ssize_t)i * outer_s);
+                } else if (k_expected == 1 && fast_dim == 1) {
+                    pinfo->nplanes = 1;
+                    pinfo->plane_n = slow_dim;
+                    pinfo->plane_bytes = info->len;
+                    pinfo->outer_stride = info->len;
+                    pinfo->planes[0] = info->ptr;
+                }
+            }
+        }
+        return 0;
+    }
+
+    if (info->ndim == 2 && info->shape != NULL && info->strides != NULL && info->itemsize > 0) {
+        if (info->shape[0] == (Py_ssize_t)k_expected &&
+            (info->shape[1] <= 1 || info->strides[1] == info->itemsize)) {
+            outer_ax = 0;
+            inner_ax = 1;
+        } else if (info->shape[1] == (Py_ssize_t)k_expected &&
+                   (info->shape[0] <= 1 || info->strides[0] == info->itemsize)) {
+            outer_ax = 1;
+            inner_ax = 0;
+        } else {
+            goto not_contiguous;
+        }
+        ng = info->shape[inner_ax];
+        if (ng < 0)
+            goto not_contiguous;
+        s = info->strides[outer_ax];
+        if (ng > 0 && info->itemsize > C2PY_SSIZE_T_MAX / ng) {
+            snprintf(_msg, sizeof(_msg),
+                     "%s: plane byte size overflows Py_ssize_t", w);
+            PyErr_SetString(PyExc_ValueError, _msg);
+            c2py_planes_unpin(pins, k_expected);
+            return -1;
+        }
+        pbytes = ng * info->itemsize;
+        abs_s = (s < 0) ? ((s == -C2PY_SSIZE_T_MAX - 1) ? C2PY_SSIZE_T_MAX : -s) : s;
+        if (ng > 0 && k_expected > 1 &&
+            (s == -C2PY_SSIZE_T_MAX - 1 || abs_s > C2PY_SSIZE_T_MAX / (Py_ssize_t)(k_expected - 1))) {
+            snprintf(_msg, sizeof(_msg),
+                     "%s: outer-strided plane offset overflows Py_ssize_t", w);
+            PyErr_SetString(PyExc_ValueError, _msg);
+            c2py_planes_unpin(pins, k_expected);
+            return -1;
+        }
+        if (want_writable && ng > 0 && k_expected > 1 && abs_s < pbytes) {
+            snprintf(_msg, sizeof(_msg),
+                     "%s: writable outer-strided buffer has overlapping planes "
+                     "(outer stride " C2PY_LLD ", plane bytes " C2PY_LLD ")",
+                     w, (long long)s, (long long)pbytes);
+            PyErr_SetString(PyExc_ValueError, _msg);
+            c2py_planes_unpin(pins, k_expected);
+            return -1;
+        }
+        pinfo->is_dense = 0;
+        pinfo->is_tuple = 0;
+        pinfo->nplanes = k_expected;
+        pinfo->plane_n = ng;
+        pinfo->plane_bytes = pbytes;
+        pinfo->outer_stride = s;
+        pinfo->slow_axis = outer_ax;
+        pinfo->fast_axis = inner_ax;
+        if (ng == 0) {
+            for (i = 0; i < k_expected; i++)
+                pinfo->planes[i] = info->ptr;
+        } else {
+            for (i = 0; i < k_expected; i++)
+                pinfo->planes[i] = (void *)((char *)info->ptr + (Py_ssize_t)i * s);
+        }
+        return 0;
+    }
+
+not_contiguous:
+    snprintf(_msg, sizeof(_msg),
+             "%s: buffer not contiguous (expected C/F contiguous buffer, "
+             "%d-plane inner-contiguous 2D slice, or %d-tuple of 1D buffers)",
+             w, k_expected, k_expected);
+    PyErr_SetString(PyExc_ValueError, _msg);
+    c2py_planes_unpin(pins, k_expected);
     return -1;
 }
 

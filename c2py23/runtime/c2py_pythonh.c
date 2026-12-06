@@ -48,6 +48,11 @@ C2PY_HIDDEN int c2py_runtime_init(void)
     C2PY.Float_FromDouble   = PyFloat_FromDouble;
     C2PY.Tuple_New          = PyTuple_New;
     C2PY.Tuple_SetItem      = PyTuple_SetItem;
+    C2PY.Tuple_Size         = PyTuple_Size;
+    C2PY.Tuple_GetItem      = PyTuple_GetItem;
+    C2PY.tuple_type         = (void *)&PyTuple_Type;
+    C2PY.Type_IsSubtype     = (int (*)(void*, void*))PyType_IsSubtype;
+    C2PY.Object_IsInstance  = PyObject_IsInstance;
     C2PY.Bytes_FromStringAndSize = PyBytes_FromStringAndSize;
     C2PY.Long_AsLong        = PyLong_AsLong;
     C2PY.Float_AsDouble     = PyFloat_AsDouble;

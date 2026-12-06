@@ -182,6 +182,30 @@ def test_transform_stress():
     print("PASS: transform stress (%d calls)" % _ITERATIONS)
 
 
+def test_planes_stress():
+    """Stress test: K-plane tuples and partial-pin cleanup error paths."""
+    sys.path.insert(0, os.path.join(_SCRIPT_DIR, "cases", "planes"))
+    import planesmod
+
+    ubi = _double_array([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])
+    for _ in range(_ITERATIONS):
+        gx = _double_array([1.0, 2.0, 3.0, 4.0])
+        gy = _double_array([0.5, 0.5, 0.5, 0.5])
+        gz = _double_array([0.1, 0.2, 0.3, 0.4])
+        ox = _zeros_double(4)
+        oy = _zeros_double(4)
+        oz = _zeros_double(4)
+        planesmod.score_vec(ubi, (gx, gy, gz), 0.1)
+        planesmod.transform_vec((gx, gy, gz), (ox, oy, oz))
+        # Partial-pin error path: elem 0 & 1 pinned, elem 2 has mismatched length
+        bad = _double_array([1.0, 2.0])
+        try:
+            planesmod.score_vec(ubi, (gx, gy, bad), 0.1)
+        except ValueError:
+            pass
+    print("PASS: planes stress (%d calls)" % _ITERATIONS)
+
+
 def check_rss():
     """Read RSS (resident set size) in pages from /proc/self/statm."""
     try:
@@ -218,6 +242,7 @@ def main():
         test_gil_release_stress,
         test_constants_stress,
         test_transform_stress,
+        test_planes_stress,
     ]
 
     rss_before = check_rss()

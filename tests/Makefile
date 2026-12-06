@@ -133,6 +133,7 @@ MODULES := \
 	tests/cases/ptralign/ptralignmod$(EXT) \
 	tests/cases/autoformat/autoformatmod$(EXT) \
 	tests/cases/fakendarray/fakendmod$(EXT) \
+	tests/cases/planes/planesmod$(EXT) \
 	examples/kissfft_wrap/kissfftmod$(EXT) \
 	examples/lz4_wrap/lz4mod$(EXT) \
 	$(BENCH_TARGETS)

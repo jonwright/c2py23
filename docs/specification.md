@@ -66,6 +66,7 @@ The `load_c2py()` function auto-detects the format:
             "params": {"param_name": "description"},   # optional
             "gil_release": True,                       # optional
             "acquire": ["ndarray", "buffer"],          # optional: backend order
+            "planes": {"out": 3},                      # optional: K-plane SoA
             "checks": ["expression"],                  # optional
             "c_overloads": [
                 {
@@ -175,7 +176,7 @@ order for correct behavior.  All ordering-dependent data (`"c_overloads"`,
 `"variants"`, `"functions"`, `"checks"`, Python and C signature parameter
 lists) is stored in Python lists, which always preserve declaration order
 on every Python version (2.7 through 3.15).  Dicts (`"map"`, `"outputs"`,
-`"constants"`, `"params"`) are accessed exclusively via key lookup.  No
+`"constants"`, `"params"`, `"planes"`) are accessed exclusively via key lookup.  No
 `OrderedDict` is required.
 
 Additional per-key details:
@@ -203,6 +204,7 @@ Additional per-key details:
 | `"check_format"` | `bool` | no | derive element-type checks from C pointee types (default: `True`) |
 | `"check_alignment"` | `bool` | no | reject buffers not aligned for the C pointer type they are passed as (default: `True`) |
 | `"acquire"` | `list[str]` | no | acquisition backend order (default: `["ndarray", "buffer"]`) |
+| `"planes"` | `dict[str, int]` | no | enable `K`-plane SoA acquisition for named buffer params (`1 <= K <= 16`) |
 | `"expand"` | `dict[str, list[str]]` | no | template expansion variables |
 | `"checks"` | `list[str]` | no | pre-condition expressions |
 | `"c_overloads"` | `list[dict]` | yes | ordered list of C overloads |
@@ -495,7 +497,7 @@ map_expr ::= py_param_name
            | literal
 
 buffer_attr ::= buf "." attr
-attr ::= "ptr" | "n" | "len" | "format" | "ndim" | "shape" "[" int "]" | "itemsize" | "strides" "[" int "]" | "slow_axis" | "fast_axis" | "slow_dim" | "fast_dim"
+attr ::= "ptr" | "n" | "len" | "format" | "ndim" | "shape" "[" int "]" | "itemsize" | "strides" "[" int "]" | "slow_axis" | "fast_axis" | "slow_dim" | "fast_dim" | "plane" "[" int "]" | "plane_n" | "nplanes" | "is_dense" | "is_tuple"
 ```
 
 Buffer attribute reference:
@@ -510,6 +512,11 @@ Buffer attribute reference:
 | `buf.shape[i]` | `buf->shape[i]` | Size of dimension i |
 | `buf.itemsize` | `buf->itemsize` | Bytes per element |
 | `buf.strides[i]` | `buf->strides[i]` | Bytes between elements along dimension i |
+| `buf.plane[i]` | `pinfo->planes[i]` | Pointer to plane i (requires `planes`) |
+| `buf.plane_n` | `pinfo->plane_n` | Element count per plane (requires `planes`) |
+| `buf.nplanes` | `pinfo->nplanes` | Number of planes found (`K` or 0; requires `planes`) |
+| `buf.is_dense` | `pinfo->is_dense` | 1 if dense C/F-contiguous, 0 otherwise (requires `planes`) |
+| `buf.is_tuple` | `pinfo->is_tuple` | 1 if acquired from a Python tuple, 0 otherwise (requires `planes`) |
 
 For scalar Python parameters (`int`, `float`), the expression is simply the
 parameter name. The generated code uses the local C variable (`c_name`).
@@ -646,6 +653,10 @@ attributes and operators are available:
 | `buf.fast_axis` | `_c2py_fast_axis_buf_*` | ndim-1 (C-contiguous) or 0 (F-contiguous) |
 | `buf.slow_dim` | `buf->shape[_c2py_slow_axis_buf_*]` | Size of the slowest-varying dimension |
 | `buf.fast_dim` | `buf->shape[_c2py_fast_axis_buf_*]` | Size of the fastest-varying dimension |
+| `buf.plane_n` | `pinfo->plane_n` | Elements per plane (requires `planes`) |
+| `buf.nplanes` | `pinfo->nplanes` | Detected plane count (`K` or 0; requires `planes`) |
+| `buf.is_dense` | `pinfo->is_dense` | 1 if dense C/F-contiguous (requires `planes`) |
+| `buf.is_tuple` | `pinfo->is_tuple` | 1 if acquired from a `K`-tuple (requires `planes`) |
 | integer literal | `42` | |
 | float literal | `3.14` | |
 | string literal | `"hello"` | |
@@ -707,6 +718,62 @@ map: {a: "a.ptr", n: "a.slow_dim", out: "out.ptr"}
 
 This works for any ndim -- `slow_dim` is always the size of the axis
 that the C loop iterates over.
+
+> [!NOTE]
+> Remember from [Array Dimension Notation](#array-dimension-notation) that
+> C array notation (`double gv[]` or `double gv[][3]`) auto-derives
+> `gv.slow_axis == 0` in `checks:`, whereas pointer syntax (`double *gv`)
+> does not.  If an AoS/SoA dispatch function intends to accept F-contiguous
+> transposed buffers (such as `gv.T`), declare the C parameter as
+> `const double *gv` rather than `const double gv[][3]`; otherwise the
+> auto-generated `slow_axis == 0` check rejects F-contiguous inputs before
+> `when:` dispatch runs.
+
+#### Multi-Plane SoA Buffers: `planes`
+
+By default, c2py23 requires every buffer to be dense (C- or F-contiguous).
+To wrap Structure-of-Arrays (SoA) kernels taking `K` unit-stride 1D
+component pointers `(const T *gx, const T *gy, const T *gz, intptr_t ng)`
+alongside AoS `(const T *gv, intptr_t ng)` overloads, opt in per parameter
+with `"planes": {"gv": K}` (`1 <= K <= 16`) on the function definition:
+
+```python
+{
+    "py_sig": "score(ubi: buffer, gv: buffer, tol: float) -> int",
+    "planes": {"gv": 3},
+    "c_overloads": [
+        {
+            "sig": "int score_aos(const double *ubi, const double *gv, intptr_t ng, double tol)",
+            "when": "gv.ndim == 2 and gv.fast_dim == 3",
+            "map": {"ubi": "ubi.ptr", "gv": "gv.ptr", "ng": "gv.slow_dim", "tol": "tol"},
+        },
+        {
+            "sig": "int score_soa(const double *ubi, const double *gx, const double *gy, const double *gz, intptr_t ng, double tol)",
+            "map": {
+                "ubi": "ubi.ptr",
+                "gx": "gv.plane[0]",
+                "gy": "gv.plane[1]",
+                "gz": "gv.plane[2]",
+                "ng": "gv.plane_n",
+                "tol": "tol",
+            },
+        },
+    ],
+}
+```
+
+A `planes`-enabled parameter accepts three zero-copy input forms:
+
+1. **Dense C-order or F-order 2D buffers** (`(K, n)` C, `(n, K)` F, and AoS `(n, K)` C / `(K, n)` F).
+2. **Outer-strided, inner-contiguous 2D slices**, such as `gv[:, :5000]` (`shape=(K, n)`, `strides=(S, itemsize)`) or `gv_F[:5000, :]` (`shape=(n, K)`, `strides=(itemsize, S)`).  Writable outer-strided buffers require `|S| >= n * itemsize` (always enforced at pin time regardless of `check_aliasing`).
+3. **A `K`-tuple (or `namedtuple`) of contiguous 1D buffers**, such as `(cf.gx, cf.gy, cf.gz)`, all having equal element count `plane_n` and matching element format/itemsize.  On tuple inputs `gv.n == K * gv.plane_n`, `gv.ndim == 0`, `gv.is_tuple == 1`, and `gv.is_dense == 0`.
+
+To keep AoS and SoA dispatch safe automatically:
+
+- Any overload whose `map:` uses `gv.ptr` gets an implied `gv.is_dense` guard (so tuples and outer-strided 2D slices never reach an AoS pointer overload).
+- Any overload whose `map:` uses `gv.plane[k]` gets an implied `gv.nplanes == K` guard.
+- Pointee element-type checks, alignment checks (on every plane pointer), and writable `restrict` alias checks (per-plane byte intervals, rejecting `(a, a, b)` and cross-argument slice overlaps) all apply automatically.
+- C array-dimension syntax (`double gv[][3]`) cannot be mapped to `gv.plane[k]`; use plain pointer syntax (`double *gx`).
 
 #### Quoting in map values
 

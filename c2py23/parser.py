@@ -35,6 +35,8 @@ else:
 # Integer constants and int defaults are emitted as C long long.
 _INT64_MIN = -(2**63)
 _INT64_MAX = 2**63 - 1
+_MAX_PLANES = 16
+_PLANE_ATTRS = frozenset(["plane", "plane_n", "nplanes", "is_dense", "is_tuple"])
 
 # ---------------------------------------------------------------------------
 # 7-bit ASCII validation
@@ -264,6 +266,7 @@ class FuncDef(
         check_aliasing=True,
         check_format=True,
         check_alignment=True,
+        planes=None,
     ):
         self = super(FuncDef, cls).__new__(
             cls,
@@ -281,6 +284,7 @@ class FuncDef(
         self.check_aliasing = check_aliasing
         self.check_format = check_format
         self.check_alignment = check_alignment
+        self.planes = planes or {}
         return self
 
 
@@ -1171,6 +1175,61 @@ def _reject_ptr_arith(name, checks, overloads, path):
             )
 
 
+def _validate_plane_exprs(name, planes, checks, overloads, path):
+    """Validate .plane[k] and plane metadata attributes against function 'planes'."""
+
+    def walk(expr):
+        if expr is None:
+            return
+        if isinstance(expr, Subscript):
+            if isinstance(expr.obj, Attr) and expr.obj.attr == "plane":
+                if isinstance(expr.obj.obj, Var):
+                    vname = expr.obj.obj.name
+                    if vname not in planes:
+                        raise ValueError(
+                            "Function '%s' in %s: '%s.plane[%d]' requires '%s' in 'planes'"
+                            % (name, path, vname, expr.index, vname)
+                        )
+                    if expr.index < 0 or expr.index >= planes[vname]:
+                        raise ValueError(
+                            "Function '%s' in %s: '%s.plane[%d]' index out of range for planes['%s'] = %d"
+                            % (name, path, vname, expr.index, vname, planes[vname])
+                        )
+                    return
+            walk(expr.obj)
+            return
+        if isinstance(expr, Attr):
+            if expr.attr == "plane":
+                vname = _resolve_buf_name(expr.obj) or "?"
+                raise ValueError(
+                    "Function '%s' in %s: '%s.plane' must be subscripted (e.g. '%s.plane[0]')"
+                    % (name, path, vname, vname)
+                )
+            if expr.attr in _PLANE_ATTRS and isinstance(expr.obj, Var):
+                vname = expr.obj.name
+                if vname not in planes:
+                    raise ValueError(
+                        "Function '%s' in %s: '%s.%s' requires '%s' in 'planes'" % (name, path, vname, expr.attr, vname)
+                    )
+            walk(expr.obj)
+            return
+        if isinstance(expr, (Compare, BinOp)):
+            walk(expr.left)
+            walk(expr.right)
+            return
+        if isinstance(expr, UnaryOp):
+            walk(expr.operand)
+
+    for c in checks:
+        walk(c)
+    for ol in overloads:
+        walk(ol.when_expr)
+        for e in ol.map_exprs.values():
+            walk(e)
+        for v in ol.variants or ():
+            walk(v.when_expr)
+
+
 def _parse_func(raw, path):
     py_sig_str = _get_required(raw, "py_sig", path)
     name, py_params, ret_type = _parse_py_sig(py_sig_str, path)
@@ -1357,6 +1416,21 @@ def _parse_func(raw, path):
     check_format = bool(raw.get("check_format", True))
     check_alignment = bool(raw.get("check_alignment", True))
 
+    planes_raw = raw.get("planes", {})
+    if planes_raw is None:
+        planes_raw = {}
+    if not isinstance(planes_raw, dict):
+        raise ValueError("'planes' must be a dict in {}".format(path))
+    buf_param_names = set(p.name for p in py_params if p.pytype == "buffer")
+    planes = {}
+    for pname, k_val in planes_raw.items():
+        _check_ascii(pname, "planes key", path)
+        if pname not in buf_param_names:
+            raise ValueError("Unknown or non-buffer param '{}' in planes of '{}' in {}".format(pname, name, path))
+        if isinstance(k_val, bool) or not isinstance(k_val, _INTEGER_TYPES) or k_val < 1 or k_val > _MAX_PLANES:
+            raise ValueError("planes['{}'] must be an integer between 1 and {} in {}".format(pname, _MAX_PLANES, path))
+        planes[pname] = int(k_val)
+
     # Acquisition backend order. Maps to C2PY_PIN_* constants.
     # Default: [ndarray, buffer]
     _ACQUIRE_MAP = {
@@ -1386,6 +1460,18 @@ def _parse_func(raw, path):
     def _add_auto_checks_from(cparams, map_exprs):
         for cp in cparams:
             if cp.array_dims:
+                expr = map_exprs.get(cp.name) if map_exprs else None
+                if (
+                    isinstance(expr, Subscript)
+                    and isinstance(expr.obj, Attr)
+                    and expr.obj.attr == "plane"
+                    and isinstance(expr.obj.obj, Var)
+                ):
+                    raise ValueError(
+                        "Function '%s' in %s: C array-dimension parameter '%s' cannot be mapped "
+                        "to '%s.plane[%d]'; use pointer syntax instead"
+                        % (name, path, cp.name, expr.obj.obj.name, expr.index)
+                    )
                 buf_name = _cparam_to_bufname(cp, map_exprs, py_params)
                 for ac in _derive_array_checks(buf_name, cp.array_dims):
                     if ac not in seen_auto:
@@ -1414,6 +1500,7 @@ def _parse_func(raw, path):
             pdesc = str(params[pname]) if not isinstance(params[pname], _STRING_TYPES) else params[pname]
             params[pname] = _check_ascii(pdesc, "params.{}".format(pname), path)
 
+    _validate_plane_exprs(name, planes, checks, overloads, path)
     _reject_ptr_arith(name, checks, overloads, path)
 
     # A void * return reaches Python as an int (a bare address); py_sig must
@@ -1441,6 +1528,7 @@ def _parse_func(raw, path):
         check_aliasing=check_aliasing,
         check_format=check_format,
         check_alignment=check_alignment,
+        planes=planes,
     )
 
 
@@ -1709,8 +1797,10 @@ def _escape_c_str(s):
 
 
 def _is_ptr_expr(expr):
-    """Check if expression is a .ptr access."""
+    """Check if expression is a .ptr or .plane[k] pointer access."""
     if isinstance(expr, Attr) and expr.attr == "ptr":
+        return True
+    if isinstance(expr, Subscript) and isinstance(expr.obj, Attr) and expr.obj.attr == "plane":
         return True
     return False
 
@@ -1778,8 +1868,23 @@ def _expr_to_source(expr):
 # ---- Expression transpilation ----
 
 
-# Integer-valued buffer attributes (Py_ssize_t or int in c2py_ptr_info).
-_INT_ATTRS = frozenset(["len", "n", "itemsize", "ndim", "slow_dim", "fast_dim", "slow_axis", "fast_axis"])
+# Integer-valued buffer attributes (Py_ssize_t or int in c2py_ptr_info / c2py_planes_info).
+_INT_ATTRS = frozenset(
+    [
+        "len",
+        "n",
+        "itemsize",
+        "ndim",
+        "slow_dim",
+        "fast_dim",
+        "slow_axis",
+        "fast_axis",
+        "plane_n",
+        "nplanes",
+        "is_dense",
+        "is_tuple",
+    ]
+)
 
 _LL_HELPERS = {"+": "c2py_add_ll", "-": "c2py_sub_ll", "*": "c2py_mul_ll", "/": "c2py_div_ll", "%": "c2py_mod_ll"}
 
@@ -1796,6 +1901,8 @@ def _expr_is_int(expr, scalar_params):
     if isinstance(expr, Attr):
         return expr.attr in _INT_ATTRS
     if isinstance(expr, Subscript):
+        if isinstance(expr.obj, Attr) and expr.obj.attr == "plane":
+            return False
         return True
     if isinstance(expr, UnaryOp):
         return expr.op in ("-", "+") and _expr_is_int(expr.operand, scalar_params)
@@ -1886,11 +1993,16 @@ def _expr_to_c(expr, buf_params, scalar_params, current_ol):
             return "c2py_shape_at({0}, _c2py_slow_axis_{0})".format(obj)
         elif attr == "fast_dim":
             return "c2py_shape_at({0}, _c2py_fast_axis_{0})".format(obj)
+        elif attr in ("plane_n", "nplanes", "is_dense", "is_tuple"):
+            return "p" + obj + "->" + attr
         else:
             return obj + "->" + attr
 
     elif isinstance(expr, Subscript):
         idx = expr.index
+        if isinstance(expr.obj, Attr) and expr.obj.attr == "plane":
+            base = _expr_to_c(expr.obj.obj, buf_params, scalar_params, current_ol)
+            return "p{}->planes[{}]".format(base, idx)
         if isinstance(expr.obj, Attr) and expr.obj.attr in ("shape", "strides"):
             # Bounds-safe: shape[k] / strides[k] must never index past ndim.
             base = _expr_to_c(expr.obj.obj, buf_params, scalar_params, current_ol)
@@ -1951,13 +2063,13 @@ def _expr_to_c(expr, buf_params, scalar_params, current_ol):
             and expr.right.attr == "format"
         ):
             if op == "==":
-                return (
-                    "(c2py_format_type({0}) != '\\0' && c2py_format_type({0}) == c2py_format_type({1}))"
-                ).format(left, right)
+                return ("(c2py_format_type({0}) != '\\0' && c2py_format_type({0}) == c2py_format_type({1}))").format(
+                    left, right
+                )
             elif op == "!=":
-                return (
-                    "(c2py_format_type({0}) == '\\0' || c2py_format_type({0}) != c2py_format_type({1}))"
-                ).format(left, right)
+                return ("(c2py_format_type({0}) == '\\0' || c2py_format_type({0}) != c2py_format_type({1}))").format(
+                    left, right
+                )
             else:
                 raise ValueError("Unsupported comparison op '{}' for format attributes".format(op))
         else:

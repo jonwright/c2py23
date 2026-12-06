@@ -68,17 +68,18 @@ typedef struct {
 #define C2PY_EXPORT
 #endif
 
-/* Buffer flags -- pythonh aliases for CPython constants */
-#define C2PY_BUF_READ   PyBUF_READ
-#define C2PY_BUF_WRITE  PyBUF_WRITE
+/* Buffer flags -- boolean want_writable flags matching c2py_runtime.h
+ * (must be 0/1 because want_writable is tested as a truth value). */
+#define C2PY_BUF_READ   0
+#define C2PY_BUF_WRITE  1
 
 /* Thin wrappers that call the real CPython API directly.
  * The same names are defined as inline functions in the dlsym backend;
  * in pythonh mode, these macros take precedence. */
 #define c2py_acquire_buffer(o,b,w) \
     PyObject_GetBuffer((PyObject*)(o),(b), \
-        ((w) ? (PyBUF_FORMAT|PyBUF_C_CONTIGUOUS|PyBUF_STRIDES|PyBUF_ND|PyBUF_WRITABLE) \
-              : (PyBUF_FORMAT|PyBUF_C_CONTIGUOUS|PyBUF_STRIDES|PyBUF_ND)))
+        ((w) ? (PyBUF_FORMAT|PyBUF_STRIDES|PyBUF_ND|PyBUF_WRITABLE) \
+              : (PyBUF_FORMAT|PyBUF_STRIDES|PyBUF_ND)))
 #define c2py_release_buffer(b)  PyBuffer_Release(b)
 
 /* FT module defs are just standard ones in pythonh mode */

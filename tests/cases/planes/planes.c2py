@@ -1,0 +1,174 @@
+{
+    "module": "planesmod",
+    "source": ["planes.c"],
+    "timing": True,
+    "free_threading": True,
+    "functions": [
+        {
+            "py_sig": "score_vec(ubi: buffer, gv: buffer, tol: float) -> int",
+            "planes": {"gv": 3},
+            "checks": [
+                "ubi.format == 'd'",
+                "ubi.n == 9",
+            ],
+            "c_overloads": [
+                {
+                    "sig": "int score_aos_f64(const double *ubi, const double *gv, intptr_t ng, double tol)",
+                    "when": "gv.format == 'd' and gv.ndim == 2 and gv.fast_dim == 3",
+                    "map": {"ubi": "ubi.ptr", "gv": "gv.ptr", "ng": "gv.slow_dim", "tol": "tol"},
+                },
+                {
+                    "sig": "int score_soa_f64(const double *ubi, const double *gx, const double *gy, const double *gz, intptr_t ng, double tol)",
+                    "when": "gv.format == 'd'",
+                    "map": {
+                        "ubi": "ubi.ptr",
+                        "gx": "gv.plane[0]",
+                        "gy": "gv.plane[1]",
+                        "gz": "gv.plane[2]",
+                        "ng": "gv.plane_n",
+                        "tol": "tol",
+                    },
+                },
+                {
+                    "sig": "int score_aos_f32(const double *ubi, const float *gv, intptr_t ng, double tol)",
+                    "when": "gv.format == 'f' and gv.ndim == 2 and gv.fast_dim == 3",
+                    "map": {"ubi": "ubi.ptr", "gv": "gv.ptr", "ng": "gv.slow_dim", "tol": "tol"},
+                },
+                {
+                    "sig": "int score_soa_f32(const double *ubi, const float *gx, const float *gy, const float *gz, intptr_t ng, double tol)",
+                    "when": "gv.format == 'f'",
+                    "map": {
+                        "ubi": "ubi.ptr",
+                        "gx": "gv.plane[0]",
+                        "gy": "gv.plane[1]",
+                        "gz": "gv.plane[2]",
+                        "ng": "gv.plane_n",
+                        "tol": "tol",
+                    },
+                },
+            ],
+            "default_raise": "ValueError: expected [N,3], [3,N], or 3-tuple of 1D float32/float64 buffers",
+        },
+        {
+            "py_sig": "transform_vec(xyz: buffer, out: buffer) -> void",
+            "planes": {"xyz": 3, "out": 3},
+            "checks": [
+                "out.n == xyz.n",
+            ],
+            "c_overloads": [
+                {
+                    "sig": "void xfrm_aos_aos(const double *xyz, double *out, intptr_t n)",
+                    "when": "xyz.ndim == 2 and xyz.fast_dim == 3 and out.ndim == 2 and out.fast_dim == 3",
+                    "map": {"xyz": "xyz.ptr", "out": "out.ptr", "n": "xyz.slow_dim"},
+                },
+                {
+                    "sig": "void xfrm_aos_soa(const double *xyz, double *ox, double *oy, double *oz, intptr_t n)",
+                    "when": "xyz.ndim == 2 and xyz.fast_dim == 3",
+                    "map": {
+                        "xyz": "xyz.ptr",
+                        "ox": "out.plane[0]",
+                        "oy": "out.plane[1]",
+                        "oz": "out.plane[2]",
+                        "n": "xyz.slow_dim",
+                    },
+                },
+                {
+                    "sig": "void xfrm_soa_aos(const double *x, const double *y, const double *z, double *out, intptr_t n)",
+                    "when": "out.ndim == 2 and out.fast_dim == 3",
+                    "map": {
+                        "x": "xyz.plane[0]",
+                        "y": "xyz.plane[1]",
+                        "z": "xyz.plane[2]",
+                        "out": "out.ptr",
+                        "n": "xyz.plane_n",
+                    },
+                },
+                {
+                    "sig": "void xfrm_soa_soa(const double *x, const double *y, const double *z, double *ox, double *oy, double *oz, intptr_t n)",
+                    "map": {
+                        "x": "xyz.plane[0]",
+                        "y": "xyz.plane[1]",
+                        "z": "xyz.plane[2]",
+                        "ox": "out.plane[0]",
+                        "oy": "out.plane[1]",
+                        "oz": "out.plane[2]",
+                        "n": "xyz.plane_n",
+                    },
+                },
+            ],
+            "default_raise": "ValueError: expected [N,3], [3,N], or 3-tuple of 1D float64 buffers",
+        },
+        {
+            "py_sig": "geom6(xyz: buffer, out6: buffer) -> void",
+            "planes": {"xyz": 3, "out6": 6},
+            "checks": [
+                "out6.n == 2 * xyz.n",
+            ],
+            "c_overloads": [
+                {
+                    "sig": "void geom6_soa(const double *x, const double *y, const double *z, double *o0, double *o1, double *o2, double *o3, double *o4, double *o5, intptr_t n)",
+                    "map": {
+                        "x": "xyz.plane[0]",
+                        "y": "xyz.plane[1]",
+                        "z": "xyz.plane[2]",
+                        "o0": "out6.plane[0]",
+                        "o1": "out6.plane[1]",
+                        "o2": "out6.plane[2]",
+                        "o3": "out6.plane[3]",
+                        "o4": "out6.plane[4]",
+                        "o5": "out6.plane[5]",
+                        "n": "xyz.plane_n",
+                    },
+                },
+            ],
+        },
+        {
+            "py_sig": "sum3_soa(gv: buffer) -> float",
+            "planes": {"gv": 3},
+            "c_overloads": [
+                {
+                    "group": "sum3_grp",
+                    "map": {
+                        "gx": "gv.plane[0]",
+                        "gy": "gv.plane[1]",
+                        "gz": "gv.plane[2]",
+                        "n": "gv.plane_n",
+                    },
+                    "variants": [
+                        {
+                            "name": "sum3_soa_unroll",
+                            "sig": "double sum3_soa_unroll(const double *gx, const double *gy, const double *gz, intptr_t n)",
+                            "default": False,
+                        },
+                        {
+                            "name": "sum3_soa_scalar",
+                            "sig": "double sum3_soa_scalar(const double *gx, const double *gy, const double *gz, intptr_t n)",
+                            "default": True,
+                        },
+                    ],
+                },
+            ],
+        },
+        {
+            "py_sig": "which_path(gv: buffer) -> int",
+            "planes": {"gv": 3},
+            "c_overloads": [
+                {
+                    "sig": "int which_aos(const double *gv, intptr_t ng)",
+                    "when": "gv.ndim == 2 and gv.fast_dim == 3",
+                    "map": {"gv": "gv.ptr", "ng": "gv.slow_dim"},
+                },
+                {
+                    "sig": "int which_soa(const double *gx, const double *gy, const double *gz, intptr_t ng)",
+                    "map": {
+                        "gx": "gv.plane[0]",
+                        "gy": "gv.plane[1]",
+                        "gz": "gv.plane[2]",
+                        "ng": "gv.plane_n",
+                    },
+                },
+            ],
+            "default_raise": "ValueError: expected [N,3], [3,N], or 3-tuple of 1D float64 buffers",
+        },
+    ],
+}
