@@ -108,17 +108,17 @@ def test_check_arithmetic_overflow():
     widthmod.fill_grid(out, 2, 3)
     assert out == bytearray(b"\x01" * 6)
     msg = _expect_value_error(widthmod.fill_grid, bytearray(6), 2, 4)
-    assert "out.n >= (rows * cols)" in msg, msg
+    assert "out.n >= rows * cols" in msg, msg
     # 2**32 * 2**32 wraps to 0 in 64 bits: the check must not pass.
     msg = _expect_value_error(widthmod.fill_grid, bytearray(6), 2**32, 2**32)
-    assert "integer overflow or division by zero in check: out.n >= (rows * cols)" in msg, msg
+    assert "integer overflow or division by zero in check: out.n >= rows * cols" in msg, msg
 
 
 def test_map_division_by_zero():
     """data.len / k with k == 0 raises instead of trapping (SIGFPE)."""
     assert widthmod.chunk_len(bytearray(10), 2) == 5
     msg = _expect_value_error(widthmod.chunk_len, bytearray(10), 0)
-    assert "integer overflow or division by zero in map: n = (data.len / k)" in msg, msg
+    assert "integer overflow or division by zero in map: n = data.len / k" in msg, msg
 
 
 def test_when_arithmetic_overflow():
@@ -126,7 +126,7 @@ def test_when_arithmetic_overflow():
     assert widthmod.pick_half(bytearray(10), 11) == 1
     assert widthmod.pick_half(bytearray(10), 10) == 0
     msg = _expect_value_error(widthmod.pick_half, bytearray(10), 2**62)
-    assert "integer overflow or division by zero in when: (data.len * k) > 100" in msg, msg
+    assert "integer overflow or division by zero in when: data.len * k > 100" in msg, msg
 
 
 def test_old_buffer_is_bytes():
