@@ -414,7 +414,7 @@ def test_round_trip_check_for_pointer_width_receivers():
         arith = "c2py_add_ll(c_offset, 1, &_c2py_ovf)"
         cond = "if ((long long)({0})({1}) != (long long)({1})) {{".format(ctype, arith)
         assert cond in code, "<{0}> round-trip check on scalar".format(ctype)
-        assert "(offset + 1) out of range for C {0} offset".format(ctype) in code
+        assert "offset + 1 out of range for C {0} offset".format(ctype) in code
     _pass()
 
 
@@ -1653,6 +1653,35 @@ def test_dict_equivalence():
     if errors:
         raise AssertionError("\n".join(errors))
     print("PASS: dict format load (%d files)" % len(c2py_files))
+
+
+def test_expr_to_source_precedence():
+    """Verify _expr_to_source emits minimal precedence-preserving parentheses."""
+    from c2py23.parser import parse_expr
+
+    cases = [
+        ("a and b and c", "a and b and c"),
+        ("a or b or c", "a or b or c"),
+        ("(a or b) and c", "(a or b) and c"),
+        ("a and (b or c)", "a and (b or c)"),
+        ("a == 1 and b == 2 and (c == 3 or d == 4)", "a == 1 and b == 2 and (c == 3 or d == 4)"),
+        ("x.n == 3 * s.n", "x.n == 3 * s.n"),
+        ("(a + b) * c", "(a + b) * c"),
+        ("a - b - c", "a - b - c"),
+        ("a - (b - c)", "a - (b - c)"),
+        ("a / (b * c)", "a / (b * c)"),
+        ("not (a and b)", "not (a and b)"),
+        ("not a == 1", "not a == 1"),
+        ("-1", "-1"),
+        ("-(a + b)", "-(a + b)"),
+        ("-(-x)", "-(-x)"),
+    ]
+    for src, expected in cases:
+        ast = parse_expr(src)
+        rendered = _expr_to_source(ast)
+        assert rendered == expected, "Expected %r for %r, got %r" % (expected, src, rendered)
+        assert parse_expr(rendered) == ast, "AST round-trip mismatch for %r -> %r" % (src, rendered)
+    _pass()
 
 
 if __name__ == "__main__":

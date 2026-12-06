@@ -1836,14 +1836,34 @@ def _is_simple_expr(expr):
 # ---- Check emission and diagnostics ----
 
 
+_BINOP_PREC = {"or": 1, "and": 2, "+": 5, "-": 5, "*": 6, "/": 6, "%": 6}
+
+
+def _expr_prec(expr):
+    """Return binding precedence for an AST node (higher binds tighter)."""
+    if isinstance(expr, BinOp):
+        return _BINOP_PREC.get(expr.op, 0)
+    if isinstance(expr, UnaryOp):
+        return 3 if expr.op == "not" else 7
+    if isinstance(expr, Compare):
+        return 4
+    return 8
+
+
 def _expr_to_source(expr):
     """Convert an AST node back to its source form (for comments/error messages)."""
     if isinstance(expr, Var):
         return expr.name
     elif isinstance(expr, Attr):
-        return _expr_to_source(expr.obj) + "." + expr.attr
+        obj_src = _expr_to_source(expr.obj)
+        if _expr_prec(expr.obj) < 8:
+            obj_src = "(" + obj_src + ")"
+        return obj_src + "." + expr.attr
     elif isinstance(expr, Subscript):
-        return _expr_to_source(expr.obj) + "[" + str(expr.index) + "]"
+        obj_src = _expr_to_source(expr.obj)
+        if _expr_prec(expr.obj) < 8:
+            obj_src = "(" + obj_src + ")"
+        return obj_src + "[" + str(expr.index) + "]"
     elif isinstance(expr, IntLit):
         return str(expr.value)
     elif isinstance(expr, FloatLit):
@@ -1851,11 +1871,32 @@ def _expr_to_source(expr):
     elif isinstance(expr, StrLit):
         return "'" + expr.value + "'"
     elif isinstance(expr, Compare):
-        return "{} {} {}".format(_expr_to_source(expr.left), expr.op, _expr_to_source(expr.right))
+        left_src = _expr_to_source(expr.left)
+        right_src = _expr_to_source(expr.right)
+        if _expr_prec(expr.left) <= 4:
+            left_src = "(" + left_src + ")"
+        if _expr_prec(expr.right) <= 4:
+            right_src = "(" + right_src + ")"
+        return "{} {} {}".format(left_src, expr.op, right_src)
     elif isinstance(expr, BinOp):
-        return "({} {} {})".format(_expr_to_source(expr.left), expr.op, _expr_to_source(expr.right))
+        prec = _BINOP_PREC.get(expr.op, 0)
+        left_src = _expr_to_source(expr.left)
+        right_src = _expr_to_source(expr.right)
+        if _expr_prec(expr.left) < prec:
+            left_src = "(" + left_src + ")"
+        # Right child with equal precedence needs parens for left-associative AST fidelity
+        if _expr_prec(expr.right) <= prec:
+            right_src = "(" + right_src + ")"
+        return "{} {} {}".format(left_src, expr.op, right_src)
     elif isinstance(expr, UnaryOp):
-        return "{}({})".format(expr.op, _expr_to_source(expr.operand))
+        op_src = _expr_to_source(expr.operand)
+        if expr.op == "not":
+            if _expr_prec(expr.operand) < 3:
+                return "not ({})".format(op_src)
+            return "not {}".format(op_src)
+        if _expr_prec(expr.operand) < 7 or (isinstance(expr.operand, UnaryOp) and expr.operand.op == expr.op):
+            return "{}({})".format(expr.op, op_src)
+        return "{}{}".format(expr.op, op_src)
     else:
         return str(expr)
 
