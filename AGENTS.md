@@ -322,9 +322,11 @@ clone `tests/test_all.py` cannot find the containers.
   - `params:` -- per-parameter descriptions (optional)
   - `checks:` -- pre-conditions (optional)
   - `gil_release:` -- release the GIL during C calls (optional, per-function)
+  - `planes:` -- opt-in `{param: K}` (`1 <= K <= 16`) for multi-plane SoA buffers accepting `K`-tuples (`tuple`/`namedtuple`, not `list`) of contiguous 1D buffers and outer-strided/inner-contiguous 2D slices via `buf.plane[0..K-1]`, `buf.plane_n`, `buf.nplanes`, `buf.is_dense`, `buf.is_tuple` (optional)
   - `c_overloads:` -- ordered list of C function alternatives with `sig:`, `map:`, `when:`, `outputs:`, `name:`, `variants:`, `group:`, `doc:` (optional)
     `sig:` supports array dimension notation (`const double gv[][3]`, `double arr[5]`),
-    which auto-generates buffer shape/contiguity checks.
+    which auto-generates `slow_axis == 0` and shape checks.  Use pointer syntax
+    (`const double *gv`) instead for AoS/SoA overloads accepting F-order `gv.T` or `gv.plane[k]`.
   - `default_raise:` -- error when no overload matches (optional)
   - `doc:` -- custom docstring (optional)
 
@@ -480,7 +482,9 @@ The `.c2py` author-facing safety rules now live in the user guide under
 "Writing Safe .c2py Definitions":
 `docs/user_guide.md#writing-safe-c2py-definitions`.  That section covers the
 requirements that the generator now derives for every buffer mapped as
-`buf.ptr` (element type, alignment, contiguity) plus their opt-outs
+`buf.ptr` or `buf.plane[k]` (element type, alignment, contiguity, and
+per-plane writable aliasing; `.ptr` overloads on `planes`-enabled params
+are auto-guarded with `is_dense`) plus their opt-outs
 (`check_format`, `check_alignment`, `check_aliasing`), the bounds-safe
 `buf.shape[k]` / `buf.strides[k]` access, the `buf.ptr % N` alignment idiom,
 and the `'l'`/`'L'` format portability warning.

@@ -139,12 +139,14 @@ def _expr_needs_range_check(expr, scalar_params):
                 return True, False
             return False, e.name in scalar_types
         if isinstance(e, Attr):
-            if e.attr in ("len", "n", "itemsize", "slow_dim", "fast_dim"):
+            if e.attr in ("len", "n", "itemsize", "slow_dim", "fast_dim", "plane_n"):
                 return True, False
-            if e.attr in ("ndim", "slow_axis", "fast_axis"):
+            if e.attr in ("ndim", "slow_axis", "fast_axis", "nplanes", "is_dense", "is_tuple"):
                 return False, False
             return False, True
         if isinstance(e, Subscript):
+            if isinstance(e.obj, Attr) and e.obj.attr == "plane":
+                return False, True
             return True, False
         if isinstance(e, IntLit):
             return False, False
@@ -210,9 +212,24 @@ def _when_ovf_lines(ol, scalar_params, func_name):
     return _ovf_raise_lines(func_name, "when: " + _expr_to_source(ol.when_expr))
 
 
+def _is_plane_ptr_expr(expr, buf_name=None):
+    """True if expr is `<buf>.plane[k]` (or for a specific buf_name)."""
+    if not (
+        isinstance(expr, Subscript)
+        and isinstance(expr.obj, Attr)
+        and expr.obj.attr == "plane"
+        and isinstance(expr.obj.obj, Var)
+    ):
+        return False
+    if buf_name is not None:
+        return expr.obj.obj.name == buf_name
+    return True
+
+
 def _align_lines(func, cparams, map_exprs, buf_params):
     """Alignment checks for one C call: every pointer parameter mapped to
-    exactly <buf>.ptr needs the buffer aligned to sizeof its C pointee type.
+    exactly <buf>.ptr or <buf>.plane[k] needs the buffer aligned to sizeof
+    its C pointee type.
     The requirement comes from the C parameter, not from the buffer's
     itemsize: a uint64 buffer may sit at any address when it is passed as
     char * or void *, and bytes reinterpreted as double * (check_format:
@@ -228,17 +245,29 @@ def _align_lines(func, cparams, map_exprs, buf_params):
         if not cp.is_pointer or cp.base_type == "void":
             continue
         e = map_exprs.get(cp.name)
-        if not (isinstance(e, Attr) and e.attr == "ptr" and isinstance(e.obj, Var) and e.obj.name in names):
-            continue
-        key = (e.obj.name, cp.base_type)
-        if key in seen:
-            continue
-        seen.add(key)
-        where = '"' + _escape_c_str("{0}: arg '{1}'".format(func.name, e.obj.name)) + '"'
-        lines.append(
-            'if (c2py_check_alignment(info_{0}, sizeof({1}), "{1}", {2}) < 0)'.format(e.obj.name, cp.base_type, where)
-        )
-        lines.append("    return NULL;")
+        if isinstance(e, Attr) and e.attr == "ptr" and isinstance(e.obj, Var) and e.obj.name in names:
+            key = (e.obj.name, cp.base_type, "ptr")
+            if key in seen:
+                continue
+            seen.add(key)
+            where = '"' + _escape_c_str("{0}: arg '{1}'".format(func.name, e.obj.name)) + '"'
+            lines.append(
+                'if (c2py_check_alignment(info_{0}, sizeof({1}), "{1}", {2}) < 0)'.format(e.obj.name, cp.base_type, where)
+            )
+            lines.append("    return NULL;")
+        elif _is_plane_ptr_expr(e) and e.obj.obj.name in names:
+            bname = e.obj.obj.name
+            key = (bname, cp.base_type, "planes")
+            if key in seen:
+                continue
+            seen.add(key)
+            where = '"' + _escape_c_str("{0}: arg '{1}'".format(func.name, bname)) + '"'
+            lines.append(
+                'if (c2py_check_planes_alignment(pinfo_{0}, sizeof({1}), "{1}", {2}) < 0)'.format(
+                    bname, cp.base_type, where
+                )
+            )
+            lines.append("    return NULL;")
     return lines
 
 
@@ -273,16 +302,56 @@ def _implied_ndim_needs(ol, buf_params):
     return sorted(need.items())
 
 
+def _implied_plane_needs(ol, func):
+    """For a function with 'planes:', return (dense_bufs, plane_bufs) implied
+    by ol.map_exprs: dense_bufs are plane-enabled buffer names mapped via
+    .ptr (requiring pinfo_<b>->is_dense), and plane_bufs are (name, K) pairs
+    mapped via .plane[k] (requiring pinfo_<b>->nplanes == K)."""
+    planes = getattr(func, "planes", None) if func is not None else None
+    if not planes:
+        return [], []
+    dense = set()
+    plane = set()
+
+    def walk(e):
+        if isinstance(e, Subscript):
+            if _is_plane_ptr_expr(e) and e.obj.obj.name in planes:
+                plane.add(e.obj.obj.name)
+                return
+            walk(e.obj)
+        elif isinstance(e, Attr):
+            if e.attr == "ptr" and isinstance(e.obj, Var) and e.obj.name in planes:
+                dense.add(e.obj.name)
+                return
+            walk(e.obj)
+        elif isinstance(e, (Compare, BinOp)):
+            walk(e.left)
+            walk(e.right)
+        elif isinstance(e, UnaryOp):
+            walk(e.operand)
+
+    for e in ol.map_exprs.values():
+        walk(e)
+    return sorted(dense), [(b, planes[b]) for b in sorted(plane)]
+
+
 def _ol_cond(ol, buf_params, scalar_params, func=None):
     """Dispatch condition of an overload, or None if it always matches.
 
     An overload whose map: reads shape[k]/strides[k] of a buffer is only
     eligible when that buffer has more than k dimensions; the implied
     ndim terms come first so the user's when: never sees a short buffer.
+    Plane-enabled buffers mapped as .ptr or .plane[k] get implied is_dense /
+    nplanes == K terms.
     The element-type terms implied by the C pointee types follow (see
     _implied_format_checks), then the user's when:.
     """
     terms = ["info_{0}->ndim >= {1}".format(n, k) for n, k in _implied_ndim_needs(ol, buf_params)]
+    dense_bufs, plane_bufs = _implied_plane_needs(ol, func)
+    for b in dense_bufs:
+        terms.append("pinfo_{0}->is_dense".format(b))
+    for b, k in plane_bufs:
+        terms.append("pinfo_{0}->nplanes == {1}".format(b, k))
     if func is not None:
         for src in _ol_format_terms(func, ol, buf_params):
             terms.append("(" + _expr_to_c(parse_expr(src), buf_params, scalar_params, ol) + ")")
@@ -306,6 +375,20 @@ def _emit_ndim_fallback(b, func_name, overloads, buf_params, func=None):
         for n, k in _implied_ndim_needs(ol, buf_params):
             needs[n] = min(needs.get(n, k), k)
     parts = ["'{0}' needs ndim >= {1}".format(n, needs[n]) for n in sorted(needs)]
+    plane_req = {}
+    for ol in overloads:
+        dense_bufs, plane_bufs = _implied_plane_needs(ol, func)
+        for n in dense_bufs:
+            plane_req.setdefault(n, [])
+            if "dense buffer" not in plane_req[n]:
+                plane_req[n].append("dense buffer")
+        for n, k in plane_bufs:
+            plane_req.setdefault(n, [])
+            lbl = "{0} planes".format(k)
+            if lbl not in plane_req[n]:
+                plane_req[n].append(lbl)
+    for n in sorted(plane_req):
+        parts.append("'{0}' needs {1}".format(n, " or ".join(plane_req[n])))
     fmts = {}
     if func is not None and not _func_level_format_checks(func, buf_params):
         for ol in overloads:
@@ -320,7 +403,7 @@ def _emit_ndim_fallback(b, func_name, overloads, buf_params, func=None):
     # which requirement failed.
     got_fmt = []
     got_args = []
-    for n in sorted(set(needs) | set(fmts)):
+    for n in sorted(set(needs) | set(fmts) | set(plane_req)):
         got_fmt.append("'{0}' format='%s' itemsize=\" C2PY_LLD \" ndim=%d".format(n))
         got_args.append('info_{0}->format ? info_{0}->format : "(null)"'.format(n))
         got_args.append("(long long)info_{0}->itemsize".format(n))
@@ -339,8 +422,10 @@ def _emit_ndim_fallback(b, func_name, overloads, buf_params, func=None):
 
 
 def _has_implied_ndim(overloads, buf_params, func=None):
-    """True if some overload carries an implied ndim or element-type term."""
+    """True if some overload carries an implied ndim, plane, or element-type term."""
     if any(_implied_ndim_needs(ol, buf_params) for ol in overloads):
+        return True
+    if any(any(_implied_plane_needs(ol, func)) for ol in overloads):
         return True
     return func is not None and any(_ol_format_terms(func, ol, buf_params) for ol in overloads)
 
@@ -403,14 +488,15 @@ def _mentions_elem_type(expr, buf_name):
 
 def _pointee_checks(cparams, map_exprs, buf_name, label, warnings):
     """Sorted check sources implied by the pointer params in cparams that are
-    mapped to exactly <buf_name>.ptr; unknown pointee types are reported in
-    `warnings` (when it is a list)."""
+    mapped to exactly <buf_name>.ptr or <buf_name>.plane[k]; unknown pointee
+    types are reported in `warnings` (when it is a list)."""
     srcs = set()
     for cp in cparams:
         if not cp.is_pointer:
             continue
         e = map_exprs.get(cp.name)
-        if not (isinstance(e, Attr) and e.attr == "ptr" and isinstance(e.obj, Var) and e.obj.name == buf_name):
+        is_buf_ptr = isinstance(e, Attr) and e.attr == "ptr" and isinstance(e.obj, Var) and e.obj.name == buf_name
+        if not (is_buf_ptr or _is_plane_ptr_expr(e, buf_name)):
             continue
         if cp.base_type == "void":
             continue
@@ -514,6 +600,7 @@ class CBuilder:
         self._impl_has_gil_release = False
         self._gil_restore_before_py = True  # invariant marker
         self._has_goto_cleanup = False
+        self._planes_map = {}  # buf_var -> K for plane-enabled buffers
 
     # -- Low-level emit --
 
@@ -535,29 +622,47 @@ class CBuilder:
 
     # -- Buffer management in wrapper --
 
-    def declare_buffer(self, name):
+    def declare_buffer(self, name, planes_k=0):
         self._buf_names.append(name)
         base = name.replace("info_", "", 1)
-        self.emit("    c2py_buf_pin pin_{0};".format(base))
-        self.emit("    c2py_ptr_info info_{0};".format(base))
+        if planes_k > 0:
+            self._planes_map[name] = planes_k
+            self.emit("    c2py_buf_pin pin_{0}[{1}];".format(base, planes_k))
+            self.emit("    c2py_planes_info pinfo_{0};".format(base))
+            self.emit("    void *_planes_{0}[{1}];".format(base, planes_k))
+        else:
+            self.emit("    c2py_buf_pin pin_{0};".format(base))
+            self.emit("    c2py_ptr_info info_{0};".format(base))
 
     def emit_buf_pin_init(self, buf_var):
         base = buf_var.replace("info_", "", 1)
-        self.emit("    c2py_pin_init(&pin_{0});".format(base))
+        if buf_var in self._planes_map:
+            self.emit("    c2py_planes_pin_init(pin_{0}, {1});".format(base, self._planes_map[buf_var]))
+        else:
+            self.emit("    c2py_pin_init(&pin_{0});".format(base))
 
     def acquire_buffer(self, buf_var, py_var, flags, func_name):
-        """Emits c2py_pin with correct failure path.
+        """Emits c2py_pin / c2py_pin_planes with correct failure path.
 
         First buffer: return NULL on failure (nothing to clean up).
         Subsequent: goto cleanup on failure.
         """
         first = len(self._acquired) == 0
         base = buf_var.replace("info_", "", 1)
-        self.emit(
-            "    if (c2py_pin({0}, &pin_{1}, &info_{1}, {2}, _acqord_{3}, {4}) == -1)".format(
-                py_var, base, flags, func_name, len(self._acq_order)
+        if buf_var in self._planes_map:
+            k = self._planes_map[buf_var]
+            where = '"' + _escape_c_str("{0}: arg '{1}'".format(func_name, base)) + '"'
+            self.emit(
+                "    if (c2py_pin_planes({0}, pin_{1}, &pinfo_{1}, _planes_{1}, {2}, {3}, _acqord_{4}, {5}, {6}) == -1)".format(
+                    py_var, base, k, flags, func_name, len(self._acq_order), where
+                )
             )
-        )
+        else:
+            self.emit(
+                "    if (c2py_pin({0}, &pin_{1}, &info_{1}, {2}, _acqord_{3}, {4}) == -1)".format(
+                    py_var, base, flags, func_name, len(self._acq_order)
+                )
+            )
         if first:
             self.emit("        return NULL;")
         else:
@@ -573,7 +678,10 @@ class CBuilder:
             self.emit("cleanup:")
         for buf_var in reversed(self._acquired):
             base = buf_var.replace("info_", "", 1)
-            self.emit("    c2py_unpin_buffer(&pin_{0});".format(base))
+            if buf_var in self._planes_map:
+                self.emit("    c2py_planes_unpin(pin_{0}, {1});".format(base, self._planes_map[buf_var]))
+            else:
+                self.emit("    c2py_unpin_buffer(&pin_{0});".format(base))
         self._acquired = []
         self._has_goto_cleanup = False
 
@@ -653,26 +761,63 @@ class CBuilder:
         if not ordered_writable:
             return
         ordered = ordered_writable + sorted(n for n in const_set if n not in writable)
+        planes = getattr(func, "planes", None) or {}
 
-        infos = ", ".join("&info_" + n for n in ordered)
-        self.emit("    /* restrict check: writable buffers must not overlap */")
-        self.emit("    {")
-        self.emit("        c2py_ptr_info *_c2py_ov[] = {{ {0} }};".format(infos))
-        self.emit(
-            "        if (c2py_check_no_overlap(_c2py_ov, {0}, {1}) < 0)".format(len(ordered_writable), len(ordered))
-        )
-        self.emit("            goto cleanup;")
-        self.emit("    }")
-        self.emit("")
-        self._has_goto_cleanup = True
+        if not planes:
+            infos = ", ".join("&info_" + n for n in ordered)
+            self.emit("    /* restrict check: writable buffers must not overlap */")
+            self.emit("    {")
+            self.emit("        c2py_ptr_info *_c2py_ov[] = {{ {0} }};".format(infos))
+            self.emit(
+                "        if (c2py_check_no_overlap(_c2py_ov, {0}, {1}) < 0)".format(len(ordered_writable), len(ordered))
+            )
+            self.emit("            goto cleanup;")
+            self.emit("    }")
+            self.emit("")
+            self._has_goto_cleanup = True
+        else:
+            max_ranges = sum(planes.get(n, 1) for n in ordered)
+            self.emit("    /* restrict check: writable buffers/planes must not overlap */")
+            self.emit("    {")
+            self.emit("        c2py_byte_range _c2py_ov[{0}];".format(max_ranges))
+            self.emit("        int _c2py_nr = 0;")
+            self.emit("        int _c2py_nw = 0;")
+            for n in ordered_writable:
+                if n in planes:
+                    self.emit("        _c2py_nr += c2py_planes_add_ranges(&pinfo_{0}, &_c2py_ov[_c2py_nr]);".format(n))
+                else:
+                    self.emit("        _c2py_ov[_c2py_nr].start = (uintptr_t)info_{0}.ptr;".format(n))
+                    self.emit("        _c2py_ov[_c2py_nr].len = info_{0}.len;".format(n))
+                    self.emit("        _c2py_nr++;")
+            self.emit("        _c2py_nw = _c2py_nr;")
+            for n in ordered:
+                if n in ordered_writable:
+                    continue
+                if n in planes:
+                    self.emit("        _c2py_nr += c2py_planes_add_ranges(&pinfo_{0}, &_c2py_ov[_c2py_nr]);".format(n))
+                else:
+                    self.emit("        _c2py_ov[_c2py_nr].start = (uintptr_t)info_{0}.ptr;".format(n))
+                    self.emit("        _c2py_ov[_c2py_nr].len = info_{0}.len;".format(n))
+                    self.emit("        _c2py_nr++;")
+            self.emit("        if (c2py_check_no_overlap_ranges(_c2py_ov, _c2py_nw, _c2py_nr) < 0)")
+            self.emit("            goto cleanup;")
+            self.emit("    }")
+            self.emit("")
+            self._has_goto_cleanup = True
 
-    def emit_contiguity_decls(self, buf_params):
+    def emit_contiguity_decls(self, buf_params, planes=None):
         """Declare the per-buffer axis variables (C89: before any statement)."""
+        planes = planes or {}
         for p in buf_params:
-            self.emit("    int _c2py_slow_axis_info_{0} = -1;".format(p.name))
-            self.emit("    int _c2py_fast_axis_info_{0} = -1;".format(p.name))
+            if p.name in planes:
+                self.emit("    c2py_ptr_info *info_{0} = &pinfo_{0}->base;".format(p.name))
+                self.emit("    int _c2py_slow_axis_info_{0} = pinfo_{0}->slow_axis;".format(p.name))
+                self.emit("    int _c2py_fast_axis_info_{0} = pinfo_{0}->fast_axis;".format(p.name))
+            else:
+                self.emit("    int _c2py_slow_axis_info_{0} = -1;".format(p.name))
+                self.emit("    int _c2py_fast_axis_info_{0} = -1;".format(p.name))
 
-    def emit_contiguity_checks(self, buf_params, func_name):
+    def emit_contiguity_checks(self, buf_params, func_name, planes=None):
         """Emit contiguity validation for each buffer.
 
         Also emits _c2py_slow_axis_buf_{name} -- the index of the slowest
@@ -682,9 +827,15 @@ class CBuilder:
         """
         if not buf_params:
             return
+        planes = planes or {}
 
         for p in buf_params:
             name = p.name
+            if name in planes:
+                self.emit("    (void)info_{0};".format(name))
+                self.emit("    (void)_c2py_slow_axis_info_{0};".format(name))
+                self.emit("    (void)_c2py_fast_axis_info_{0};".format(name))
+                continue
             self.emit("    (void)_c2py_slow_axis_info_{0};".format(name))
             self.emit("    (void)_c2py_fast_axis_info_{0};".format(name))
             self.emit("    /* contiguity check: {0} */".format(name))
@@ -991,10 +1142,14 @@ def _emit_static_dispatch(b, func, buf_params, scalar_params, timing):
 def _emit_impl_func(b, func, buf_params, scalar_params, timing, has_gil_release):
     name = func.name
     void_ptr_names = _collect_void_ptr_names(func)
+    planes = getattr(func, "planes", None) or {}
 
     params_c = []
     for p in buf_params:
-        params_c.append("c2py_ptr_info *info_" + p.name)
+        if p.name in planes:
+            params_c.append("c2py_planes_info *pinfo_" + p.name)
+        else:
+            params_c.append("c2py_ptr_info *info_" + p.name)
     for p in scalar_params:
         if p.pytype == "int":
             if p.name in void_ptr_names:
@@ -1009,7 +1164,7 @@ def _emit_impl_func(b, func, buf_params, scalar_params, timing, has_gil_release)
     b.emit("{")
 
     # C89: every declaration precedes the first statement.
-    b.emit_contiguity_decls(buf_params)
+    b.emit_contiguity_decls(buf_params, planes)
     if _func_uses_checked_arith(func, scalar_params):
         b.emit("    int _c2py_ovf = 0;  /* set by c2py_*_ll on overflow */")
 
@@ -1025,7 +1180,7 @@ def _emit_impl_func(b, func, buf_params, scalar_params, timing, has_gil_release)
         b.emit_blank()
 
     # Contiguity checks (inside impl so when: conditions can use them)
-    b.emit_contiguity_checks(buf_params, name)
+    b.emit_contiguity_checks(buf_params, name, planes)
 
     # Checks
     for check in func.checks:
@@ -1908,8 +2063,9 @@ def _emit_wrapper_locals(b, buf_params, scalar_params, func, timing=False):
             else:
                 b.emit("    double c_%s = %s;" % (p.name, _float_literal(default_val)))
 
+    planes = getattr(func, "planes", None) or {}
     for p in buf_params:
-        b.declare_buffer("info_" + p.name)
+        b.declare_buffer("info_" + p.name, planes.get(p.name, 0))
 
     b.emit("    PyObject *ret = NULL;")
 
@@ -1991,8 +2147,10 @@ def _emit_decode_dtype_check(b, func, p, supported_chars, supported_itemsizes):
     """
     name = func.name
     pos = _py_param_position(func, p.name)
+    planes = getattr(func, "planes", None) or {}
+    info_expr = "pinfo_{0}.base".format(p.name) if p.name in planes else "info_{0}".format(p.name)
     cmp_parts = ["_last == '{0}'".format(c) for c in supported_chars]
-    cmp_parts.extend("info_{0}.itemsize == {1}".format(p.name, sz) for sz in supported_itemsizes)
+    cmp_parts.extend("{0}.itemsize == {1}".format(info_expr, sz) for sz in supported_itemsizes)
     last_cmp = " || ".join(cmp_parts)
     expected_parts = []
     if supported_chars:
@@ -2002,7 +2160,7 @@ def _emit_decode_dtype_check(b, func, p, supported_chars, supported_itemsizes):
     expected = "; or ".join(expected_parts)
     b.emit("    /* decode-time dtype check: {0} */".format(p.name))
     b.emit("    {")
-    b.emit('        const char *_fmt = info_{0}.format ? info_{0}.format : "B";'.format(p.name))
+    b.emit('        const char *_fmt = {0}.format ? {0}.format : "B";'.format(info_expr))
     b.emit("        char _last = c2py_format_type(_fmt);")
     b.emit("        if (!(_last && ({0}))) {{".format(last_cmp))
     b.emit("            PyErr_Format(PyExc_TypeError,")
@@ -2048,9 +2206,13 @@ def _emit_wrapper_body(b, func, buf_params, scalar_params, name, timing=False):
         b.emit_restrict_checks(buf_params, func)
 
     # Call impl (with timing ticks around it)
+    planes = getattr(func, "planes", None) or {}
     impl_args = []
     for p in buf_params:
-        impl_args.append("&info_" + p.name)
+        if p.name in planes:
+            impl_args.append("&pinfo_" + p.name)
+        else:
+            impl_args.append("&info_" + p.name)
     for p in scalar_params:
         impl_args.append("c_" + p.name)
 
@@ -2682,8 +2844,12 @@ def _doc(func):
         lines.append("")
         lines.append("Parameters")
         lines.append("----------")
+        planes = getattr(func, "planes", None) or {}
         for p in func.py_params:
-            lines.append("{} : {}".format(p.name, p.pytype))
+            if p.name in planes:
+                lines.append("{} : {} or {}-tuple of 1D buffers".format(p.name, p.pytype, planes[p.name]))
+            else:
+                lines.append("{} : {}".format(p.name, p.pytype))
             param_info = _derive_param_info(p.name, func.checks, func.overloads)
             if param_info:
                 for info in param_info:

@@ -278,6 +278,75 @@ lower-dimensional buffer than the C signature expects: just add a `1`
 dimension on the Python side. It is always valid because `shape == 1`
 dimensions contribute zero stride difference in contiguous layouts.
 
+### Multi-Plane SoA and AoS Dispatch (`planes`)
+
+When C / SIMD kernels have both an **AoS** signature (`const double *gv, intptr_t ng`)
+and an **SoA** signature taking `K` separate unit-stride 1D pointers
+(`const double *gx, const double *gy, const double *gz, intptr_t ng`), opt in per
+parameter with `"planes": {"gv": K}` (`1 <= K <= 16`):
+
+```python
+{
+    "py_sig": "score_vec(ubi: buffer, gv: buffer, tol: float) -> int",
+    "planes": {"gv": 3},
+    "checks": [
+        "ubi.format == 'd'",
+        "ubi.n == 9",
+    ],
+    "c_overloads": [
+        {
+            # AoS: dense (n, 3) C-order or (3, n) F-order (gv.T)
+            "sig": "int score_aos(const double *ubi, const double *gv, intptr_t ng, double tol)",
+            "when": "gv.format == 'd' and gv.ndim == 2 and gv.fast_dim == 3",
+            "map": {"ubi": "ubi.ptr", "gv": "gv.ptr", "ng": "gv.slow_dim", "tol": "tol"},
+        },
+        {
+            # SoA: (gx, gy, gz) tuple, dense (3, n) C / (n, 3) F, or outer-strided 2D slice
+            "sig": "int score_soa(const double *ubi, const double *gx, const double *gy, const double *gz, intptr_t ng, double tol)",
+            "when": "gv.format == 'd'",
+            "map": {
+                "ubi": "ubi.ptr",
+                "gx": "gv.plane[0]",
+                "gy": "gv.plane[1]",
+                "gz": "gv.plane[2]",
+                "ng": "gv.plane_n",
+                "tol": "tol",
+            },
+        },
+    ],
+}
+```
+
+With `"planes": {"gv": 3}`, Python callers can pass any of six zero-copy layouts
+to the same function:
+
+| Python input | Memory layout | Dispatches to |
+|---|---|---|
+| `gv_aos` `(n, 3)` C-order | Interleaved AoS | `score_aos` (`is_dense == 1`, `fast_dim == 3`) |
+| `gv_aos.T` `(3, n)` F-order | Interleaved AoS | `score_aos` (`is_dense == 1`, `fast_dim == 3`) |
+| `gv_soa` `(3, n)` C-order | 3 contiguous rows | `score_soa` (`nplanes == 3`) |
+| `gv_soa.T` `(n, 3)` F-order | 3 contiguous columns | `score_soa` (`nplanes == 3`) |
+| `gv_soa[:, :m]` or `gv_soa_F[:m, :]` | Outer-strided, inner-contiguous 2D slice | `score_soa` (`is_dense == 0`, `nplanes == 3`) |
+| `(gx, gy, gz)` or `namedtuple` | `K`-tuple of contiguous 1D buffers | `score_soa` (`is_tuple == 1`, `nplanes == 3`) |
+
+Important rules and pitfalls:
+
+- **Tuples only, not lists:** `(gx, gy, gz)` and `namedtuple` subclasses are
+  accepted; Python `list` (`[gx, gy, gz]`) raises `TypeError`.
+- **Unit-stride components:** Inner-strided arrays (`gv[:, ::2]`, `gv[:, ::-1]`)
+  are rejected with `ValueError`.
+- **Writable non-overlap:** Writable outer-strided 2D buffers require
+  `|outer_stride| >= n * itemsize` (broadcast `stride == 0` is allowed only when
+  read-only), and writable tuples like `(a, a, b)` are rejected with `ValueError`.
+- **`(3, 3)` disambiguation:** A dense `(3, 3)` C-order array matches the AoS
+  overload when AoS is listed first; `(gx, gy, gz)` of length 3 and outer-strided
+  `gv[:, :3]` have `is_dense == 0` and always route to SoA.
+- **Use pointer syntax, not `gv[][3]`:** C array notation (`const double gv[][3]`)
+  auto-derives `gv.slow_axis == 0` (which rejects F-order `gv.T`), and cannot be
+  mapped to `gv.plane[k]`. Always declare `const double *gv` on AoS/SoA overloads.
+- **Cross-argument size checks:** On a `K`-tuple, `gv.n == K * gv.plane_n`, so
+  `"out.n == xyz.n"` works even when mixing AoS `(n, 3)` and SoA 3-tuples.
+
 ## Writing Safe .c2py Definitions
 
 **Always validate buffer dimensions in `checks:` blocks.**  Without size
@@ -296,9 +365,9 @@ c2py23 derives several checks automatically, so the default is safe and an
 explicit `checks:` block is an addition rather than the only defence:
 
 1. **Element type.**  For every C pointer parameter mapped to exactly
-   `buf.ptr`, the generator derives an element-type check from the pointee
-   type (`double *` -> `'d'`, `int32_t *` -> `'i'`/`'l'` with itemsize 4,
-   `char *` -> itemsize 1, `void *` -> none; the table is in
+   `buf.ptr` (or `buf.plane[k]`), the generator derives an element-type check
+   from the pointee type (`double *` -> `'d'`, `int32_t *` -> `'i'`/`'l'` with
+   itemsize 4, `char *` -> itemsize 1, `void *` -> none; the table is in
    `docs/specification.md`).  An explicit `"buf.format == 'd'"` check is
    still allowed and replaces the derived one for that buffer, keeping the
    same dispatch.  Pointee types outside the table get a generation-time
@@ -307,16 +376,16 @@ explicit `checks:` block is an addition rather than the only defence:
    reinterpret raw bytes as `double *`).
 2. **Dimensionality.**  `"buf.ndim == 1"` or `"buf.ndim == 2"` rejects
    unexpected shapes.
-3. **Alignment.**  Every non-empty buffer mapped as `buf.ptr` must be
-   aligned for the C pointer type it is passed as (`double *` -> 8,
-   `int32_t *` -> 4; `char *`, `uint8_t *` and `void *` accept any
-   address, whatever the buffer's own element type).  This is checked
+3. **Alignment.**  Every non-empty buffer mapped as `buf.ptr` (or every plane
+   of `buf.plane[k]`) must be aligned for the C pointer type it is passed as
+   (`double *` -> 8, `int32_t *` -> 4; `char *`, `uint8_t *` and `void *` accept
+   any address, whatever the buffer's own element type).  This is checked
    automatically before the C call and raises
    `ValueError: f: arg 'a': buffer not aligned for the C parameter type
    double * (alignment 8, address % 8 == 1); pass an aligned copy, ...`.  Set
    `"check_alignment": False` when your C code tolerates unaligned pointers.
-   For stricter SIMD alignment use `"buf.ptr % 32 == 0"` in a `when:`
-   condition.
+   For stricter SIMD alignment use `"buf.ptr % 32 == 0"` (or
+   `"buf.plane[0] % 32 == 0"`) in a `when:` condition.
 4. **Size relationships.**  `"ibuf.n == obuf.n"` or `"obuf.n >= ibuf.n + 2"`
    -- the single most important check for preventing segfaults.
 
@@ -328,15 +397,15 @@ or `buf.strides[k]` is only eligible when the buffer has more than `k`
 dimensions.  If no overload accepts the buffer, the wrapper raises `ValueError`
 naming the buffer and the `ndim` it needs rather than crashing.
 
-### How arithmetic on `buf.ptr` is treated
+### How arithmetic on `buf.ptr` and `buf.plane[k]` is treated
 
-`buf.ptr` is a raw pointer.  Arithmetic on it is rejected: `buf.ptr + off`,
-`buf.ptr - 1` and `off + buf.ptr` all raise `ValueError` at generation time
-(pass the offset to the C function as a separate argument instead).  The one
-exception is the alignment idiom `buf.ptr % N` in a `when:` condition, which
-selects an overload on pointer alignment, e.g. `"a.ptr % 32 == 0"` for a SIMD
-kernel.  `N` must be a positive integer literal or scalar, and the generator
-reduces the pointer in `uintptr_t`.
+`buf.ptr` and `buf.plane[k]` are raw pointers.  Arithmetic on them is rejected:
+`buf.ptr + off`, `buf.plane[0] + 1`, `buf.ptr - 1` and `off + buf.ptr` all raise
+`ValueError` at generation time (pass the offset to the C function as a separate
+argument instead).  The one exception is the alignment idiom `buf.ptr % N` (or
+`buf.plane[k] % N`) in a `when:` condition, which selects an overload on pointer
+alignment, e.g. `"a.ptr % 32 == 0"` for a SIMD kernel.  `N` must be a positive
+integer literal or scalar, and the generator reduces the pointer in `uintptr_t`.
 
 ### Example: safe output buffer sizing
 
