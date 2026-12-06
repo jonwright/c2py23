@@ -252,7 +252,9 @@ def _align_lines(func, cparams, map_exprs, buf_params):
             seen.add(key)
             where = '"' + _escape_c_str("{0}: arg '{1}'".format(func.name, e.obj.name)) + '"'
             lines.append(
-                'if (c2py_check_alignment(info_{0}, sizeof({1}), "{1}", {2}) < 0)'.format(e.obj.name, cp.base_type, where)
+                'if (c2py_check_alignment(info_{0}, sizeof({1}), "{1}", {2}) < 0)'.format(
+                    e.obj.name, cp.base_type, where
+                )
             )
             lines.append("    return NULL;")
         elif _is_plane_ptr_expr(e) and e.obj.obj.name in names:
@@ -464,9 +466,7 @@ _POINTEE_FORMAT_CHECK = dict(_POINTEE_FORMAT_TABLE)
 def _pointee_types_for(buf_name, src):
     """C pointee types whose derived check for buf_name is src, in table
     order (int32_t and int share one check)."""
-    return [
-        t for t, tpl in _POINTEE_FORMAT_TABLE if _expr_to_source(parse_expr(tpl.format(buf_name))) == src
-    ]
+    return [t for t, tpl in _POINTEE_FORMAT_TABLE if _expr_to_source(parse_expr(tpl.format(buf_name))) == src]
 
 
 def _mentions_elem_type(expr, buf_name):

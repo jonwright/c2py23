@@ -928,15 +928,16 @@ c2py_is_dense_contiguous(const c2py_ptr_info *info, int *slow_axis, int *fast_ax
         *fast_axis = (int)(info->ndim - 1);
         return 1;
     }
+    if (info->ndim < 1)
+        return 1;
     /* A non-conforming exporter with no shape (and ndim >= 1) has no
      * layout to check: rejected below, shape[] is never indexed. */
-    _ok = info->ndim < 1 || info->shape != NULL;
     /* An axis of length 1 is never stepped along, so its stride is
      * irrelevant: numpy leaves it raw (0 for a[None, :], junk under
      * NPY_RELAXED_STRIDES_DEBUG) and only normalises it in its PEP 3118
      * export.  C order is tested first so that an array that is both
      * (e.g. (1, N) or (N, 1)) reports the same axes on every backend. */
-    if (_ok && info->ndim >= 1) {
+    if (info->shape != NULL) {
         /* check C-contiguous (row-major): last dim varies fastest */
         _expected = info->itemsize;
         for (_d = info->ndim - 1; _d >= 0; _d--) {
@@ -1127,9 +1128,11 @@ c2py_check_planes_alignment(const c2py_planes_info *pinfo, size_t align,
 
 typedef struct {
     Py_buffer buf;          /* opaque Py_buffer, valid when kind == PEP3118 */
+#if defined(C2PY_TARGET_PYPY) && !defined(C2PY_USE_PYTHON_H)
     char _buf_pad[1200];    /* extra space: PyPy's Py_buffer is up to 1112 bytes
                                (PyBUF_MAX_NDIM=64 with inline arrays), but we
                                compiled with CPython's sizeof(~80) */
+#endif
     int kind;               /* C2PY_PIN_* tag */
     void *ctx;              /* back-end context (DLManagedTensor* for DLPack) */
     char format_buf[8];     /* stack-local format string storage (non-PEP3118) */
@@ -1138,9 +1141,10 @@ typedef struct {
 } c2py_buf_pin;
 
 /* Reset a pin before acquisition: zero the Py_buffer (sizeof covers
- * the largest CPython layout; the _buf_pad tail is left untouched,
- * it is only scratch for PyPy's larger Py_buffer) and mark it empty
- * so c2py_unpin_buffer is a no-op until a backend succeeds.
+ * the largest CPython layout; on PyPy dlsym builds the _buf_pad tail
+ * is left untouched, it is only scratch for PyPy's larger Py_buffer)
+ * and mark it empty so c2py_unpin_buffer is a no-op until a backend
+ * succeeds.
  * Struct assignment rather than memset: gcc -O2 emits rep stos for a
  * fixed 96-byte memset, which costs more than a few vector stores. */
 static inline void
@@ -2305,6 +2309,8 @@ analyze_single:
             goto not_contiguous;
         }
         ng = info->shape[inner_ax];
+        if (ng < 0)
+            goto not_contiguous;
         s = info->strides[outer_ax];
         if (ng > 0 && info->itemsize > C2PY_SSIZE_T_MAX / ng) {
             snprintf(_msg, sizeof(_msg),
@@ -2315,7 +2321,8 @@ analyze_single:
         }
         pbytes = ng * info->itemsize;
         abs_s = (s < 0) ? ((s == -C2PY_SSIZE_T_MAX - 1) ? C2PY_SSIZE_T_MAX : -s) : s;
-        if (ng > 0 && k_expected > 1 && abs_s > C2PY_SSIZE_T_MAX / (Py_ssize_t)(k_expected - 1)) {
+        if (ng > 0 && k_expected > 1 &&
+            (s == -C2PY_SSIZE_T_MAX - 1 || abs_s > C2PY_SSIZE_T_MAX / (Py_ssize_t)(k_expected - 1))) {
             snprintf(_msg, sizeof(_msg),
                      "%s: outer-strided plane offset overflows Py_ssize_t", w);
             PyErr_SetString(PyExc_ValueError, _msg);

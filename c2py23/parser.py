@@ -1209,8 +1209,7 @@ def _validate_plane_exprs(name, planes, checks, overloads, path):
                 vname = expr.obj.name
                 if vname not in planes:
                     raise ValueError(
-                        "Function '%s' in %s: '%s.%s' requires '%s' in 'planes'"
-                        % (name, path, vname, expr.attr, vname)
+                        "Function '%s' in %s: '%s.%s' requires '%s' in 'planes'" % (name, path, vname, expr.attr, vname)
                     )
             walk(expr.obj)
             return
@@ -1427,13 +1426,9 @@ def _parse_func(raw, path):
     for pname, k_val in planes_raw.items():
         _check_ascii(pname, "planes key", path)
         if pname not in buf_param_names:
-            raise ValueError(
-                "Unknown or non-buffer param '{}' in planes of '{}' in {}".format(pname, name, path)
-            )
+            raise ValueError("Unknown or non-buffer param '{}' in planes of '{}' in {}".format(pname, name, path))
         if isinstance(k_val, bool) or not isinstance(k_val, _INTEGER_TYPES) or k_val < 1 or k_val > _MAX_PLANES:
-            raise ValueError(
-                "planes['{}'] must be an integer between 1 and {} in {}".format(pname, _MAX_PLANES, path)
-            )
+            raise ValueError("planes['{}'] must be an integer between 1 and {} in {}".format(pname, _MAX_PLANES, path))
         planes[pname] = int(k_val)
 
     # Acquisition backend order. Maps to C2PY_PIN_* constants.
@@ -2068,13 +2063,13 @@ def _expr_to_c(expr, buf_params, scalar_params, current_ol):
             and expr.right.attr == "format"
         ):
             if op == "==":
-                return (
-                    "(c2py_format_type({0}) != '\\0' && c2py_format_type({0}) == c2py_format_type({1}))"
-                ).format(left, right)
+                return ("(c2py_format_type({0}) != '\\0' && c2py_format_type({0}) == c2py_format_type({1}))").format(
+                    left, right
+                )
             elif op == "!=":
-                return (
-                    "(c2py_format_type({0}) == '\\0' || c2py_format_type({0}) != c2py_format_type({1}))"
-                ).format(left, right)
+                return ("(c2py_format_type({0}) == '\\0' || c2py_format_type({0}) != c2py_format_type({1}))").format(
+                    left, right
+                )
             else:
                 raise ValueError("Unsupported comparison op '{}' for format attributes".format(op))
         else:
